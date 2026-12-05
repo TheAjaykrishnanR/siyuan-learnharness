@@ -45,6 +45,7 @@ module.exports = (env, argv) => {
                     { from: "src/i18n/", to: "./i18n/" },
                     { from: "src/assets/oido/oido.wasm", to: "./dist/oido/oido.wasm" },
                     { from: "src/assets/oido/models/", to: "./dist/oido/models/" },
+                    { from: "src/assets/freehand/", to: "./dist/freehand/" },
                 ],
             }),
         );
@@ -55,6 +56,7 @@ module.exports = (env, argv) => {
                     { from: "src/i18n/", to: "./i18n/" },
                     { from: "src/assets/oido/oido.wasm", to: "./oido/oido.wasm" },
                     { from: "src/assets/oido/models/", to: "./oido/models/" },
+                    { from: "src/assets/freehand/", to: "./freehand/" },
                 ],
             }),
         );

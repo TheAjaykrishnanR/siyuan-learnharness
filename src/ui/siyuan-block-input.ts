@@ -1127,6 +1127,7 @@ export interface SiYuanMiniEditorOptions {
     placeholder?: string;
     initialText?: string;
     enableVoice?: boolean;
+    extraActionsHtml?: string;
     getSttModelId?: () => string;
     onChange?: (markdown: string) => void;
     onSubmit?: () => void;
@@ -1248,11 +1249,14 @@ export class SiYuanMiniEditor {
         this.wrapEl.innerHTML = `
             <div class="lh-mini-protyle__row">
                 <div class="lh-mini-protyle__editor" data-placeholder="${escapeHtml(this.opts.placeholder ?? "")}"></div>
-                ${
-                    this.opts.enableVoice
-                        ? `<button type="button" class="lh-composer-icon-btn lh-mini-protyle__mic" title="Voice input (local)">${MIC_ICON_SVG}</button>`
-                        : ""
-                }
+                <div class="lh-mini-protyle__actions">
+                    ${this.opts.extraActionsHtml ?? ""}
+                    ${
+                        this.opts.enableVoice
+                            ? `<button type="button" class="lh-composer-icon-btn lh-mini-protyle__mic" title="Voice input (local)">${MIC_ICON_SVG}</button>`
+                            : ""
+                    }
+                </div>
             </div>
             ${
                 this.opts.enableVoice

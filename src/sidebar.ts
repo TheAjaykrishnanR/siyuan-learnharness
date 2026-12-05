@@ -37,6 +37,7 @@ import {
 import { getSiyuanAiProviders, resolveModelConfig } from "./agent/llm-client";
 import {
     captureBlockDrawingSnapshot,
+    captureIframeDrawingSnapshot,
     extractAssetImagePaths,
     getActiveSiyuanDocId,
     getBlockById,
@@ -75,6 +76,9 @@ const ICON = {
     check: `<svg class="lh-svg-icon" viewBox="0 0 24 24" width="13" height="13"><polyline points="20 6 9 17 4 12"/></svg>`,
     undo: `<svg class="lh-svg-icon" viewBox="0 0 24 24" width="13" height="13"><path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 5.5 5.5a5.5 5.5 0 0 1-5.5 5.5H11"/></svg>`,
     insert: `<svg class="lh-svg-icon" viewBox="0 0 24 24" width="13" height="13"><path d="M12 3v12"/><path d="m8 11 4 4 4-4"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>`,
+    scribble: `<svg class="lh-svg-icon" viewBox="0 0 24 24" width="14" height="14"><path d="M12 19l7-7 3 3-7 7-3-3z"/><path d="M18 13l-1.5-7.5L2 2l3.5 14.5L13 18l5-5z"/></svg>`,
+    expand: `<svg class="lh-svg-icon" viewBox="0 0 24 24" width="13" height="13"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>`,
+    collapse: `<svg class="lh-svg-icon" viewBox="0 0 24 24" width="13" height="13"><polyline points="4 14 10 14 10 20"/><polyline points="20 10 14 10 14 4"/><line x1="14" y1="10" x2="21" y2="3"/><line x1="3" y1="21" x2="10" y2="14"/></svg>`,
 };
 
 export interface SidebarCallbacks {
@@ -93,6 +97,12 @@ interface ActiveQuestionDraft {
     freeText: string;
     thinking: string;
     confidenceIndex: number;
+    scribbleOpen: boolean;
+    scribbleExpanded: boolean;
+    /** Serialized JSON state from siyuan-perfect-freehand (`perfect-freehand-save`) */
+    scribbleState: string;
+    /** Cached PNG snapshot if user collapses the scribble pad before submitting */
+    scribbleSnapshot?: NoteImageAttachment;
 }
 
 export class SidebarView {
@@ -105,6 +115,7 @@ export class SidebarView {
     private viewMode: "chat" | "chats" | "graph" = "chat";
     private planExpanded = false;
     private questionDraft: ActiveQuestionDraft | null = null;
+    private pausedQuestionToolCallId: string | null = null;
 
     private sessionTitleEl!: HTMLElement;
     private backBtnEl!: HTMLElement;
@@ -135,6 +146,8 @@ export class SidebarView {
 
     private blockInput!: SiYuanBlockInput;
     private questionMiniEditors: SiYuanMiniEditor[] = [];
+    private questionFreehandIframe: HTMLIFrameElement | null = null;
+    private boundFreehandMessageListener?: (e: MessageEvent) => void;
     private graphView: KnowledgeGraphView | null = null;
 
     private unsubStore: (() => void) | null = null;
@@ -208,6 +221,31 @@ export class SidebarView {
                 this.updateSideNoteInPlace(threadId);
             }
         });
+
+        this.boundFreehandMessageListener = (event: MessageEvent) => {
+            const iframe = this.questionFreehandIframe;
+            if (!iframe || !iframe.contentWindow || event.source !== iframe.contentWindow) return;
+            if (!event.data || typeof event.data !== "object" || !this.questionDraft) return;
+
+            if (event.data.type === "perfect-freehand-ready") {
+                if (this.questionDraft.scribbleState) {
+                    iframe.contentWindow.postMessage(
+                        { type: "perfect-freehand-init", state: this.questionDraft.scribbleState },
+                        "*",
+                    );
+                }
+            } else if (event.data.type === "perfect-freehand-save" && typeof event.data.state === "string") {
+                this.questionDraft.scribbleState = event.data.state;
+                const toggleBtn = this.questionSlotEl?.querySelector(
+                    ".lh-q-scribble-toggle",
+                ) as HTMLElement | null;
+                if (toggleBtn) {
+                    const hasInk = event.data.state.length > 4 && event.data.state !== "[]";
+                    toggleBtn.classList.toggle("lh-q-scribble-toggle--has-ink", hasInk);
+                }
+            }
+        };
+        window.addEventListener("message", this.boundFreehandMessageListener);
     }
 
     public destroy(): void {
@@ -230,6 +268,10 @@ export class SidebarView {
         if (this.boundDocMouseDownListener) {
             document.removeEventListener("mousedown", this.boundDocMouseDownListener);
         }
+        if (this.boundFreehandMessageListener) {
+            window.removeEventListener("message", this.boundFreehandMessageListener);
+            this.boundFreehandMessageListener = undefined;
+        }
         this.destroyQuestionMiniEditors();
         this.blockInput?.destroy();
         this.graphView?.destroy();
@@ -238,12 +280,14 @@ export class SidebarView {
     private destroyQuestionMiniEditors(): void {
         for (const ed of this.questionMiniEditors) ed.destroy();
         this.questionMiniEditors = [];
+        this.questionFreehandIframe = null;
     }
 
     public selectChat(chatId: string): void {
         this.activeChatId = chatId;
         this.viewMode = "chat";
         this.questionDraft = null;
+        this.pausedQuestionToolCallId = null;
         this.syncViewMode();
         this.renderAllChat();
     }
@@ -631,8 +675,14 @@ export class SidebarView {
                 if (!this.activeChatId) return;
                 if (this.runner.getState(this.activeChatId).busy) {
                     this.runner.abortTurn(this.activeChatId);
-                } else if (this.runner.stopPendingQuestion(this.activeChatId)) {
-                    this.questionDraft = null;
+                    return;
+                }
+                const chat = this.peekActiveChat();
+                const pending = chat ? danglingQuestionOf(chat.messages) : null;
+                if (pending && this.pausedQuestionToolCallId !== pending.toolCallId) {
+                    this.pausedQuestionToolCallId = pending.toolCallId;
+                    this.renderQuestionCard();
+                    this.syncComposerState();
                 }
             },
         });
@@ -1183,6 +1233,21 @@ export class SidebarView {
 
         // 1. Active Question Card (inline at the bottom of the chat stream)
         if (pendingQ) {
+            if (this.pausedQuestionToolCallId === pendingQ.toolCallId) {
+                const qd = buildQuestionDataFromToolCall(pendingQ.toolCallId, pendingQ.tool, pendingQ.input);
+                const snippet = qd.question.replace(/\s+/g, " ").trim().slice(0, 72);
+                this.questionSlotEl.innerHTML = `
+                    <div class="lh-paused-question-bar">
+                        <div class="lh-paused-question-bar__info">
+                            <span class="lh-paused-question-bar__eyebrow">Question paused</span>
+                            <span class="lh-paused-question-bar__snippet">${escapeHtml(snippet)}${qd.question.length > 72 ? "…" : ""}</span>
+                        </div>
+                        <button type="button" class="lh-q-btn lh-q-btn--primary" data-action="resume-question">Resume</button>
+                    </div>
+                `;
+                this.syncScrollDownButton();
+                return;
+            }
             const qd = buildQuestionDataFromToolCall(pendingQ.toolCallId, pendingQ.tool, pendingQ.input);
             if (!this.questionDraft || this.questionDraft.toolCallId !== pendingQ.toolCallId) {
                 this.questionDraft = {
@@ -1193,6 +1258,9 @@ export class SidebarView {
                     freeText: "",
                     thinking: "",
                     confidenceIndex: DEFAULT_CONFIDENCE_INDEX,
+                    scribbleOpen: false,
+                    scribbleExpanded: false,
+                    scribbleState: "",
                 };
             }
             const draft = this.questionDraft;
@@ -1249,6 +1317,13 @@ export class SidebarView {
                     <div class="lh-q-thinking-wrap">
                         <label class="lh-q-thinking-label">Thinking <span class="lh-q-thinking-opt">(optional)</span></label>
                         <div class="lh-q-thinking-host"></div>
+                        ${
+                            draft.scribbleOpen
+                                ? `<div class="lh-freehand-frame ${draft.scribbleExpanded ? "lh-freehand-frame--expanded" : ""}">
+                                    <iframe class="lh-freehand-iframe" src="/plugins/siyuan-learnharness/freehand/app.html" title="Perfect Freehand Scribble Pad"></iframe>
+                                   </div>`
+                                : ""
+                        }
                     </div>
 
                     ${
@@ -1281,18 +1356,7 @@ export class SidebarView {
             `;
 
             const submitCurrentQuestion = () => {
-                if (!this.activeChatId || !this.questionDraft) return;
-                const d = this.questionDraft;
-                const c = CONFIDENCE_STOPS[d.confidenceIndex] ?? 50;
-                this.questionDraft = null;
-                void this.runner.submitQuestionAnswer(this.activeChatId, {
-                    dontKnow: false,
-                    values: Array.from(d.selectedValues),
-                    other: d.otherSelected ? d.otherText : undefined,
-                    text: d.freeText,
-                    thinking: d.thinking,
-                    confidence: c,
-                });
+                void this.submitActiveQuestionDraft(false);
             };
 
             const ftHost = this.questionSlotEl.querySelector(".lh-q-freetext-host") as HTMLElement | null;
@@ -1314,12 +1378,31 @@ export class SidebarView {
 
             const thinkingHost = this.questionSlotEl.querySelector(".lh-q-thinking-host") as HTMLElement | null;
             if (thinkingHost) {
+                const scribbleActionsHtml = `
+                    ${
+                        draft.scribbleOpen
+                            ? `<button type="button" class="lh-composer-icon-btn lh-q-mini-btn" data-action="toggle-question-scribble-expand" title="${
+                                  draft.scribbleExpanded ? "Compact canvas" : "Expand canvas"
+                              }" aria-label="${
+                                  draft.scribbleExpanded ? "Compact canvas" : "Expand canvas"
+                              }">${draft.scribbleExpanded ? ICON.collapse : ICON.expand}</button>`
+                            : ""
+                    }
+                    <button type="button" class="lh-composer-icon-btn lh-q-mini-btn lh-q-scribble-toggle ${
+                        draft.scribbleOpen ? "lh-q-icon-btn--active" : ""
+                    } ${
+                        draft.scribbleState && draft.scribbleState !== "[]"
+                            ? "lh-q-scribble-toggle--has-ink"
+                            : ""
+                    }" data-action="toggle-question-scribble" title="Scribble pad" aria-label="Scribble pad">${ICON.scribble}</button>
+                `;
                 this.questionMiniEditors.push(
                     new SiYuanMiniEditor(thinkingHost, {
                         app: this.callbacks.app,
                         placeholder: "Share your reasoning, hunches, or where you're unsure...",
                         initialText: draft.thinking,
                         enableVoice: true,
+                        extraActionsHtml: scribbleActionsHtml,
                         getSttModelId: () => this.stores.settingsStore.get().sttModel || "oido_v2a",
                         onChange: (val) => {
                             draft.thinking = val;
@@ -1328,6 +1411,10 @@ export class SidebarView {
                     }),
                 );
             }
+
+            this.questionFreehandIframe = this.questionSlotEl.querySelector(
+                ".lh-freehand-iframe",
+            ) as HTMLIFrameElement | null;
 
             const otherEl = this.questionSlotEl.querySelector(".lh-q-other") as HTMLInputElement | null;
             otherEl?.addEventListener("input", () => {
@@ -1369,8 +1456,9 @@ export class SidebarView {
     private syncComposerState(): void {
         const chat = this.peekActiveChat();
         const busy = chat ? this.runner.getState(chat.id).busy : false;
-        const hasPendingQuestion = Boolean(chat && !busy && danglingQuestionOf(chat.messages));
-        this.blockInput?.setBusy(busy, hasPendingQuestion);
+        const pending = chat && !busy ? danglingQuestionOf(chat.messages) : null;
+        const hasActiveQuestion = Boolean(pending && this.pausedQuestionToolCallId !== pending.toolCallId);
+        this.blockInput?.setBusy(busy, hasActiveQuestion);
         this.blockInput?.refreshPills();
     }
 
@@ -1675,25 +1763,39 @@ export class SidebarView {
                             showMessage(`Microphone error: ${err?.message ?? String(err)}`, 4000, "error");
                         });
                 }
-            } else if (action === "submit-question-answer") {
-                if (!this.activeChatId || !this.questionDraft) return;
+            } else if (action === "resume-question") {
+                this.pausedQuestionToolCallId = null;
+                this.renderQuestionCard();
+                this.syncComposerState();
+            } else if (action === "toggle-question-scribble") {
+                if (!this.questionDraft) return;
                 const draft = this.questionDraft;
-                const conf = CONFIDENCE_STOPS[draft.confidenceIndex] ?? 50;
-                this.questionDraft = null;
-                void this.runner.submitQuestionAnswer(this.activeChatId, {
-                    dontKnow: false,
-                    values: Array.from(draft.selectedValues),
-                    other: draft.otherSelected ? draft.otherText : undefined,
-                    text: draft.freeText,
-                    thinking: draft.thinking,
-                    confidence: conf,
-                });
+                if (draft.scribbleOpen && this.questionFreehandIframe) {
+                    const iframe = this.questionFreehandIframe;
+                    void captureIframeDrawingSnapshot(iframe, `scribble-thinking-${Date.now().toString(36)}.png`).then(
+                        (snap) => {
+                            if (this.questionDraft === draft) {
+                                draft.scribbleSnapshot = snap ?? undefined;
+                                draft.scribbleOpen = false;
+                                this.renderQuestionCard();
+                            }
+                        },
+                    );
+                } else {
+                    draft.scribbleOpen = !draft.scribbleOpen;
+                    this.renderQuestionCard();
+                }
+            } else if (action === "toggle-question-scribble-expand") {
+                if (!this.questionDraft) return;
+                this.questionDraft.scribbleExpanded = !this.questionDraft.scribbleExpanded;
+                const frame = this.questionSlotEl.querySelector(".lh-freehand-frame");
+                frame?.classList.toggle("lh-freehand-frame--expanded", this.questionDraft.scribbleExpanded);
+                target.innerHTML = this.questionDraft.scribbleExpanded ? ICON.collapse : ICON.expand;
+                target.title = this.questionDraft.scribbleExpanded ? "Compact canvas" : "Expand canvas";
+            } else if (action === "submit-question-answer") {
+                void this.submitActiveQuestionDraft(false);
             } else if (action === "submit-dont-know") {
-                if (!this.activeChatId || !this.questionDraft) return;
-                this.questionDraft = null;
-                void this.runner.submitQuestionAnswer(this.activeChatId, {
-                    dontKnow: true,
-                });
+                void this.submitActiveQuestionDraft(true);
             } else if (action === "skip-question") {
                 if (!this.activeChatId) return;
                 this.questionDraft = null;
@@ -2371,6 +2473,49 @@ export class SidebarView {
                 threadId: sn.id,
             });
         });
+    }
+
+    private async submitActiveQuestionDraft(dontKnow: boolean): Promise<void> {
+        if (!this.activeChatId || !this.questionDraft) return;
+        const chatId = this.activeChatId;
+        const draft = this.questionDraft;
+        const conf = CONFIDENCE_STOPS[draft.confidenceIndex] ?? 50;
+        const iframe = this.questionFreehandIframe;
+        this.questionDraft = null;
+
+        let scribbleImage: NoteImageAttachment | undefined = draft.scribbleSnapshot;
+        if (iframe) {
+            const liveSnap = await captureIframeDrawingSnapshot(
+                iframe,
+                `scribble-thinking-${Date.now().toString(36)}.png`,
+            );
+            if (liveSnap) scribbleImage = liveSnap;
+        }
+
+        if (dontKnow) {
+            await this.runner.submitQuestionAnswer(
+                chatId,
+                {
+                    dontKnow: true,
+                    thinking: draft.thinking || undefined,
+                },
+                scribbleImage,
+            );
+            return;
+        }
+
+        await this.runner.submitQuestionAnswer(
+            chatId,
+            {
+                dontKnow: false,
+                values: Array.from(draft.selectedValues),
+                other: draft.otherSelected ? draft.otherText : undefined,
+                text: draft.freeText,
+                thinking: draft.thinking,
+                confidence: conf,
+            },
+            scribbleImage,
+        );
     }
 
     /** Convert a rendered assistant step block back into clean Markdown (preserving KaTeX, formatting, code). */

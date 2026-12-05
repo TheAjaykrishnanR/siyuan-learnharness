@@ -478,6 +478,34 @@ async function rasterizeSvgToPng(svg: SVGSVGElement): Promise<string | null> {
 }
 
 /**
+ * Capture a live PNG snapshot from a same-origin drawing iframe (e.g. `siyuan-perfect-freehand` `<svg id="canvas">`).
+ */
+export async function captureIframeDrawingSnapshot(
+    iframe: HTMLIFrameElement,
+    filename = `freehand-${Date.now().toString(36)}.png`,
+): Promise<{ path: string; dataUrl: string } | null> {
+    try {
+        const doc = iframe.contentDocument;
+        if (!doc) return null;
+
+        const svg = (doc.querySelector("svg#canvas") ?? doc.querySelector("svg")) as SVGSVGElement | null;
+        if (svg) {
+            const dataUrl = await rasterizeSvgToPng(svg);
+            if (dataUrl) return { path: filename, dataUrl };
+        }
+
+        const canvas = doc.querySelector("canvas") as HTMLCanvasElement | null;
+        if (canvas && canvas.width > 0 && canvas.height > 0) {
+            const dataUrl = canvas.toDataURL("image/png");
+            if (dataUrl && dataUrl.length > 64) return { path: filename, dataUrl };
+        }
+    } catch {
+        // Cross-origin or unloaded iframe
+    }
+    return null;
+}
+
+/**
  * Capture a live PNG snapshot from a drawing/whiteboard block in the currently open SiYuan editor
  * (supports same-origin plugin/widget iframes like `siyuan-perfect-freehand` `<svg id="canvas">`,
  * as well as `<canvas>` elements inside same-origin iframes or directly in the block).
@@ -496,28 +524,8 @@ export async function captureBlockDrawingSnapshot(
     // 1. Check same-origin iframes inside the block (e.g. siyuan-perfect-freehand)
     const iframes = Array.from(blockEl.querySelectorAll("iframe"));
     for (const iframe of iframes) {
-        try {
-            const doc = iframe.contentDocument;
-            if (!doc) continue;
-
-            const svg = (doc.querySelector("svg#canvas") ?? doc.querySelector("svg")) as SVGSVGElement | null;
-            if (svg) {
-                const dataUrl = await rasterizeSvgToPng(svg);
-                if (dataUrl) {
-                    return { path: `${label}-${blockId.slice(-6)}.png`, dataUrl };
-                }
-            }
-
-            const canvas = doc.querySelector("canvas") as HTMLCanvasElement | null;
-            if (canvas && canvas.width > 0 && canvas.height > 0) {
-                const dataUrl = canvas.toDataURL("image/png");
-                if (dataUrl && dataUrl.length > 64) {
-                    return { path: `${label}-${blockId.slice(-6)}.png`, dataUrl };
-                }
-            }
-        } catch {
-            // Cross-origin iframe; skip safely
-        }
+        const snap = await captureIframeDrawingSnapshot(iframe, `${label}-${blockId.slice(-6)}.png`);
+        if (snap) return snap;
     }
 
     // 2. Fallback: direct <canvas> inside the block itself

@@ -440,7 +440,11 @@ export class SessionRunner {
     }
 
     /** Submit an answer from the Question Dock (`probe`, `recall`, `quiz`, `explain`, `ask_user_question`). */
-    public async submitQuestionAnswer(chatId: string, req: AnswerRequest): Promise<void> {
+    public async submitQuestionAnswer(
+        chatId: string,
+        req: AnswerRequest,
+        scribbleImage?: NoteImageAttachment,
+    ): Promise<void> {
         const record = this.deps.chatStore.getChat(chatId);
         if (!record) throw new Error(`Chat not found: ${chatId}`);
 
@@ -452,6 +456,11 @@ export class SessionRunner {
         const resultMsg = newAnswerResult(pending.toolCallId, pending.tool, answerData);
 
         record.messages.push(resultMsg);
+        if (scribbleImage?.dataUrl) {
+            record.messages.push(
+                newUserMessage("Attached visual thinking / scribble for my answer above.", [scribbleImage]),
+            );
+        }
         this.deps.chatStore.saveChat(record);
         this.emit(chatId);
 
