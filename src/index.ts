@@ -27,6 +27,13 @@ export default class LearnHarnessPlugin extends Plugin {
 
     private boundDocTreeMenu = this.onDocTreeMenu.bind(this);
     private boundEditorTitleMenu = this.onEditorTitleMenu.bind(this);
+    private boundBlockIconMenu = this.onBlockIconMenu.bind(this);
+
+    private hoverLearnBtn?: HTMLButtonElement;
+    private hoveredBlockEl: HTMLElement | null = null;
+    private hoverRaf: number | null = null;
+    private boundHoverMouseMove?: (e: MouseEvent) => void;
+    private boundHoverScroll?: () => void;
 
     async onload() {
         const frontEnd = getFrontend();
@@ -74,17 +81,23 @@ export default class LearnHarnessPlugin extends Plugin {
             },
         });
 
-        // 3. Register Document Tree & Editor Title Context Menus
+        // 3. Register Document Tree, Editor Title, and Block Gutter Context Menus
         this.eventBus.on("open-menu-doctree", this.boundDocTreeMenu);
         this.eventBus.on("click-editortitleicon", this.boundEditorTitleMenu);
+        this.eventBus.on("click-blockicon", this.boundBlockIconMenu);
 
-        // 4. Build Settings Dialog
+        // 4. Mount 1-click floating bulb button on hovered Protyle blocks
+        this.mountBlockHoverButton();
+
+        // 5. Build Settings Dialog
         this.buildSettingDialog();
     }
 
     onunload() {
         this.eventBus.off("open-menu-doctree", this.boundDocTreeMenu);
         this.eventBus.off("click-editortitleicon", this.boundEditorTitleMenu);
+        this.eventBus.off("click-blockicon", this.boundBlockIconMenu);
+        this.unmountBlockHoverButton();
         this.sidebarView?.destroy();
         void this.stores.flushAll();
     }
@@ -200,6 +213,190 @@ export default class LearnHarnessPlugin extends Plugin {
             click: () => {
                 if (this.sidebarView) {
                     void this.sidebarView.startSessionFromSiyuanNote(docId);
+                } else {
+                    showMessage("Open the LearnHarness dock from the right sidebar first.", 3000, "info");
+                }
+            },
+        });
+    }
+
+    private collectSurroundingBlockIds(firstEl: HTMLElement, lastEl: HTMLElement): {
+        aboveIds: string[];
+        belowIds: string[];
+    } {
+        const aboveIds: string[] = [];
+        let prev = firstEl.previousElementSibling as HTMLElement | null;
+        while (prev && aboveIds.length < 2) {
+            const id = prev.dataset?.nodeId;
+            if (id) aboveIds.unshift(id);
+            prev = prev.previousElementSibling as HTMLElement | null;
+        }
+
+        const belowIds: string[] = [];
+        let next = lastEl.nextElementSibling as HTMLElement | null;
+        while (next && belowIds.length < 2) {
+            const id = next.dataset?.nodeId;
+            if (id) belowIds.push(id);
+            next = next.nextElementSibling as HTMLElement | null;
+        }
+
+        return { aboveIds, belowIds };
+    }
+
+    private mountBlockHoverButton(): void {
+        if (this.isMobile || typeof document === "undefined") return;
+
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "lh-protyle-hover-btn fn__none";
+        btn.title = "Learn this block with LearnHarness";
+        btn.setAttribute("aria-label", "Learn this block with LearnHarness");
+        btn.innerHTML = `<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18h6"/><path d="M10 22h4"/><path d="M12 2a7 7 0 0 0-4 12.7c.6.5 1 1.3 1 2.1V18h6v-1.2c0-.8.4-1.6 1-2.1A7 7 0 0 0 12 2z"/></svg>`;
+
+        btn.addEventListener("mousedown", (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+        });
+
+        btn.addEventListener("click", (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            const blockEl = this.hoveredBlockEl;
+            const blockId = blockEl?.dataset?.nodeId;
+            if (!blockEl || !blockId) return;
+            if (!this.sidebarView) {
+                showMessage("Open the LearnHarness dock from the right sidebar first.", 3000, "info");
+                return;
+            }
+            const { aboveIds, belowIds } = this.collectSurroundingBlockIds(blockEl, blockEl);
+            this.hideBlockHoverButton();
+            void this.sidebarView.startSessionFromSiyuanBlocks({
+                blockIds: [blockId],
+                aboveIds,
+                belowIds,
+            });
+        });
+
+        document.body.appendChild(btn);
+        this.hoverLearnBtn = btn;
+
+        this.boundHoverMouseMove = (e: MouseEvent) => {
+            if (this.hoverRaf !== null) return;
+            const target = e.target as HTMLElement | null;
+            this.hoverRaf = requestAnimationFrame(() => {
+                this.hoverRaf = null;
+                this.updateBlockHoverButton(target);
+            });
+        };
+
+        this.boundHoverScroll = () => {
+            this.hideBlockHoverButton();
+        };
+
+        document.addEventListener("mousemove", this.boundHoverMouseMove, { passive: true });
+        document.addEventListener("scroll", this.boundHoverScroll, { capture: true, passive: true });
+    }
+
+    private unmountBlockHoverButton(): void {
+        if (this.hoverRaf !== null) {
+            cancelAnimationFrame(this.hoverRaf);
+            this.hoverRaf = null;
+        }
+        if (this.boundHoverMouseMove) {
+            document.removeEventListener("mousemove", this.boundHoverMouseMove);
+            this.boundHoverMouseMove = undefined;
+        }
+        if (this.boundHoverScroll) {
+            document.removeEventListener("scroll", this.boundHoverScroll, true);
+            this.boundHoverScroll = undefined;
+        }
+        this.hoverLearnBtn?.remove();
+        this.hoverLearnBtn = undefined;
+        this.hoveredBlockEl = null;
+    }
+
+    private hideBlockHoverButton(): void {
+        this.hoveredBlockEl = null;
+        this.hoverLearnBtn?.classList.add("fn__none");
+    }
+
+    private updateBlockHoverButton(target: HTMLElement | null): void {
+        const btn = this.hoverLearnBtn;
+        if (!btn || !target) {
+            this.hideBlockHoverButton();
+            return;
+        }
+        if (btn.contains(target)) {
+            return;
+        }
+        if (target.closest(".lh-dock-chat, .lh-composer-card, .b3-dialog, .b3-menu")) {
+            this.hideBlockHoverButton();
+            return;
+        }
+
+        const blockEl = target.closest(".protyle-wysiwyg [data-node-id]") as HTMLElement | null;
+        if (!blockEl) {
+            this.hideBlockHoverButton();
+            return;
+        }
+
+        const protyleContent = blockEl.closest(".protyle-content") as HTMLElement | null;
+        if (!protyleContent || protyleContent.closest(".lh-dock-chat")) {
+            this.hideBlockHoverButton();
+            return;
+        }
+
+        const rect = blockEl.getBoundingClientRect();
+        const clipRect = protyleContent.getBoundingClientRect();
+        if (rect.width < 20 || rect.height < 14 || rect.bottom < clipRect.top || rect.top > clipRect.bottom) {
+            this.hideBlockHoverButton();
+            return;
+        }
+
+        this.hoveredBlockEl = blockEl;
+        const btnSize = 24;
+        const top = Math.max(clipRect.top + 4, Math.min(rect.top + 2, clipRect.bottom - btnSize - 4));
+        const left = Math.min(rect.right - btnSize - 2, clipRect.right - btnSize - 6);
+
+        btn.style.top = `${Math.round(top)}px`;
+        btn.style.left = `${Math.round(left)}px`;
+        btn.classList.remove("fn__none");
+    }
+
+    private onBlockIconMenu(e: CustomEvent<any>): void {
+        const blockElements: HTMLElement[] | undefined = e.detail?.blockElements;
+        if (!Array.isArray(blockElements) || blockElements.length === 0) return;
+
+        const validEls = blockElements.filter((el) => Boolean(el?.dataset?.nodeId));
+        if (validEls.length === 0) return;
+
+        const blockIds = validEls.map((el) => el.dataset.nodeId!).filter(Boolean);
+        const firstEl = validEls[0]!;
+        const lastEl = validEls[validEls.length - 1]!;
+        const { aboveIds, belowIds } = this.collectSurroundingBlockIds(firstEl, lastEl);
+
+        e.detail.menu.addItem({
+            icon: "iconLearnHarness",
+            label: "Learn with LearnHarness",
+            click: () => {
+                if (this.sidebarView) {
+                    void this.sidebarView.startSessionFromSiyuanBlocks({
+                        blockIds,
+                        aboveIds,
+                        belowIds,
+                    });
+                } else {
+                    showMessage("Open the LearnHarness dock from the right sidebar first.", 3000, "info");
+                }
+            },
+        });
+
+        e.detail.menu.addItem({
+            icon: "iconLearnHarness",
+            label: "Insert Block in LearnHarness Chat",
+            click: () => {
+                if (this.sidebarView) {
+                    void this.sidebarView.insertBlockIntoInput(blockIds[0]!);
                 } else {
                     showMessage("Open the LearnHarness dock from the right sidebar first.", 3000, "info");
                 }

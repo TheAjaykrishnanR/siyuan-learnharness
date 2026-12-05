@@ -788,6 +788,7 @@
 /* Per-Block 1-Click Hover Actions */
 .lh-step-block {
     position: relative;
+    overflow: visible !important;
     border-radius: 5px;
     transition: background-color 0.12s ease;
 
@@ -806,6 +807,7 @@
 
         > .lh-block-actions {
             top: 2px;
+            bottom: auto;
             right: 4px;
         }
     }
@@ -813,7 +815,8 @@
 
 .lh-block-actions {
     position: absolute;
-    top: -12px;
+    bottom: calc(100% - 2px);
+    top: auto;
     right: 2px;
     z-index: 10;
     display: inline-flex;
@@ -828,6 +831,16 @@
     box-shadow: 0 4px 14px rgba(0, 0, 0, 0.18), var(--lh-glass-highlight);
     opacity: 0;
     pointer-events: none;
+    transition: opacity 0.12s ease;
+
+    &::after {
+        content: "";
+        position: absolute;
+        left: 0;
+        right: 0;
+        top: 100%;
+        height: 8px;
+    }
     transition: opacity 0.13s ease, transform 0.13s ease;
     user-select: none !important;
     line-height: 1;
@@ -1321,6 +1334,7 @@
     font-size: 13.5px;
     line-height: 1.66;
     width: 100%;
+    overflow: visible !important;
 
     p:first-child {
         margin-top: 0;
@@ -3346,6 +3360,40 @@
     &--error {
         color: var(--b3-theme-error);
         word-break: break-word;
+    }
+}
+
+/* 1-Click Floating LearnHarness Bulb Button on Hovered SiYuan Editor Blocks */
+.lh-protyle-hover-btn {
+    position: fixed;
+    z-index: 4;
+    width: 24px;
+    height: 24px;
+    padding: 0;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: 7px;
+    border: 1px solid color-mix(in srgb, var(--b3-theme-on-background) 14%, transparent);
+    background: color-mix(in srgb, var(--b3-theme-surface) 80%, transparent);
+    backdrop-filter: blur(12px) saturate(145%);
+    -webkit-backdrop-filter: blur(12px) saturate(145%);
+    box-shadow: 0 2px 10px rgba(0, 0, 0, 0.14);
+    color: var(--b3-theme-on-surface-light);
+    cursor: pointer;
+    opacity: 0.72;
+    transition: opacity 0.12s ease, color 0.12s ease, border-color 0.12s ease, background 0.12s ease, transform 0.12s ease;
+
+    &:hover {
+        opacity: 1;
+        color: var(--b3-theme-primary);
+        border-color: color-mix(in srgb, var(--b3-theme-primary) 42%, transparent);
+        background: color-mix(in srgb, var(--b3-theme-primary) 10%, var(--b3-theme-surface));
+        transform: scale(1.06);
+    }
+
+    &:active {
+        transform: scale(0.96);
     }
 }
 

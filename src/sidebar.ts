@@ -39,6 +39,7 @@ import {
     extractAssetImagePaths,
     getActiveSiyuanDocId,
     getBlockById,
+    insertMarkdownAtCursor,
     readNoteMarkdown,
     readSiyuanImages,
 } from "./siyuan/client";
@@ -72,6 +73,7 @@ const ICON = {
     copy: `<svg class="lh-svg-icon" viewBox="0 0 24 24" width="13" height="13"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>`,
     check: `<svg class="lh-svg-icon" viewBox="0 0 24 24" width="13" height="13"><polyline points="20 6 9 17 4 12"/></svg>`,
     undo: `<svg class="lh-svg-icon" viewBox="0 0 24 24" width="13" height="13"><path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 5.5 5.5a5.5 5.5 0 0 1-5.5 5.5H11"/></svg>`,
+    insert: `<svg class="lh-svg-icon" viewBox="0 0 24 24" width="13" height="13"><path d="M12 3v12"/><path d="m8 11 4 4 4-4"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>`,
 };
 
 export interface SidebarCallbacks {
@@ -279,6 +281,128 @@ export class SidebarView {
         }
     }
 
+    /**
+     * Start a focused LearnHarness session from one or more blocks selected via the SiYuan block gutter menu.
+     * Automatically loads any embedded images in the block(s) plus surrounding sibling blocks (especially below)
+     * so the agent can see the learner's attempts, rough work, or initial thoughts and spot misconceptions.
+     */
+    public async startSessionFromSiyuanBlocks(opts: {
+        blockIds: string[];
+        aboveIds?: string[];
+        belowIds?: string[];
+    }): Promise<void> {
+        const { blockIds, aboveIds = [], belowIds = [] } = opts;
+        if (blockIds.length === 0) return;
+
+        const readBlockMd = async (id: string): Promise<{ md: string; hPath?: string; rootId?: string }> => {
+            try {
+                const blk = await getBlockById(id);
+                if (blk) {
+                    const md = (blk.markdown || blk.content || "").trim();
+                    if (md) return { md, hPath: blk.hPath, rootId: blk.rootId };
+                }
+            } catch {
+                // fallback below
+            }
+            try {
+                const exported = await readNoteMarkdown(id);
+                return { md: exported.content.trim(), hPath: exported.hPath, rootId: exported.id };
+            } catch {
+                return { md: "" };
+            }
+        };
+
+        try {
+            const targetParts: string[] = [];
+            let primaryHPath = "";
+            let primaryRootId = blockIds[0]!;
+
+            for (const id of blockIds) {
+                const res = await readBlockMd(id);
+                if (res.md) targetParts.push(res.md);
+                if (!primaryHPath && res.hPath) primaryHPath = res.hPath;
+                if (res.rootId) primaryRootId = res.rootId;
+            }
+
+            if (targetParts.length === 0) {
+                showMessage("Could not read content from the selected block.", 3000, "info");
+                return;
+            }
+
+            const aboveParts: string[] = [];
+            for (const id of aboveIds) {
+                const res = await readBlockMd(id);
+                if (res.md) aboveParts.push(res.md);
+            }
+
+            const belowParts: string[] = [];
+            for (const id of belowIds) {
+                const res = await readBlockMd(id);
+                if (res.md) belowParts.push(res.md);
+            }
+
+            const targetMd = targetParts.join("\n\n").slice(0, 4000);
+            const aboveMd = aboveParts.join("\n\n").slice(0, 1200);
+            const belowMd = belowParts.join("\n\n").slice(0, 3000);
+
+            // Load embedded images from the focused block(s) and any attempt images right below
+            const imagePaths = Array.from(
+                new Set([
+                    ...extractAssetImagePaths(targetMd),
+                    ...extractAssetImagePaths(belowMd),
+                ]),
+            ).slice(0, 4);
+            const images = imagePaths.length > 0 ? await readSiyuanImages(imagePaths, 4) : [];
+
+            const sections: string[] = [`### Focused Block\n${targetMd}`];
+            if (aboveMd) {
+                sections.push(`### Context Immediately Above\n${aboveMd}`);
+            }
+            if (belowMd) {
+                sections.push(
+                    `### Notes / Attempts Immediately Below (check for learner's initial thoughts, rough work, or solution attempts)\n${belowMd}`,
+                );
+            }
+
+            const noteTitle = primaryHPath.split("/").filter(Boolean).pop() || primaryHPath || "Selected Block";
+            const plainSnippet = targetMd
+                .replace(/!\[[^\]]*\]\([^)]+\)/g, "[Image]")
+                .replace(/[#*_`>\[\]()]/g, " ")
+                .replace(/\s+/g, " ")
+                .trim();
+            const sessionTitle =
+                plainSnippet && plainSnippet !== "[Image]"
+                    ? plainSnippet.slice(0, 48)
+                    : `${noteTitle} — Block`;
+
+            const chat = this.stores.chatStore.createChat({
+                title: sessionTitle,
+                kind: "teach",
+                linkedDocId: blockIds[0]!,
+                linkedDocTitle: sessionTitle,
+            });
+            chat.messages.push(
+                newSiyuanNoteContextMessage({
+                    docId: blockIds[0]!,
+                    title: sessionTitle,
+                    hPath: primaryHPath || primaryRootId,
+                    markdownExcerpt: sections.join("\n\n"),
+                    images: images.length > 0 ? images : undefined,
+                }),
+            );
+            this.stores.chatStore.saveChat(chat);
+            this.selectChat(chat.id);
+
+            const hasBelow = Boolean(belowMd);
+            const prompt = hasBelow
+                ? `Help me learn and understand this block ((${blockIds[0]} "${sessionTitle.replace(/"/g, "'")}")). I've also included the surrounding blocks below it — if I wrote any attempts or initial thoughts there, use them to spot where I went wrong or what I'm missing.`
+                : `Help me learn and understand this block ((${blockIds[0]} "${sessionTitle.replace(/"/g, "'")}")).`;
+            await this.runner.sendUserMessage(chat.id, prompt);
+        } catch (err: any) {
+            showMessage(`Could not read SiYuan block: ${err?.message ?? String(err)}`, 4000, "error");
+        }
+    }
+
     /** Insert a block reference directly into the current chat's mini Protyle editor. */
     public async insertBlockIntoInput(blockId: string): Promise<void> {
         this.viewMode = "chat";
@@ -358,6 +482,7 @@ export class SidebarView {
                     <button type="button" class="lh-selection-bar__btn" data-sel-action="relevance" title="Explain why this matters to the goal">${ICON.target}<span>Relevance</span></button>
                     <button type="button" class="lh-selection-bar__btn" data-sel-action="example" title="Give a concrete example or intuition">${ICON.spark}<span>Example</span></button>
                     <button type="button" class="lh-selection-bar__btn" data-sel-action="custom" title="Ask your own question about this selection">${ICON.ask}<span>Ask</span></button>
+                    <button type="button" class="lh-selection-bar__btn" data-sel-action="insert-cursor" title="Insert selection into active note at cursor">${ICON.insert}<span>Insert</span></button>
                 </div>
             </div>
         `;
@@ -1798,13 +1923,26 @@ export class SidebarView {
         this.selectionBarEl.addEventListener("click", (ev) => {
             const btn = (ev.target as HTMLElement).closest("[data-sel-action]") as HTMLElement | null;
             if (!btn) return;
-            const action = btn.dataset.selAction as SideNoteIntent | undefined;
+            const rawAction = btn.dataset.selAction;
             const quote = this.currentSelectionQuote;
             const anchor = this.currentSelectionAnchor;
             this.hideSelectionBar();
             window.getSelection()?.removeAllRanges();
 
-            if (!quote || !this.activeChatId || !action) return;
+            if (!quote || !rawAction) return;
+
+            if (rawAction === "insert-cursor") {
+                const res = insertMarkdownAtCursor(quote);
+                if (res.ok) {
+                    showMessage("Inserted at cursor", 1800, "info");
+                } else {
+                    showMessage(res.reason || "Could not insert into active note.", 3000, "info");
+                }
+                return;
+            }
+
+            if (!this.activeChatId) return;
+            const action = rawAction as SideNoteIntent;
 
             // Prefer non-polluting inline side-note when selection is anchored to an assistant block
             if (anchor) {
@@ -1915,6 +2053,7 @@ export class SidebarView {
                         <button type="button" class="lh-block-actions__btn" data-block-action="relevance" title="Why does this matter here?">${ICON.target}</button>
                         <button type="button" class="lh-block-actions__btn" data-block-action="example" title="Give an example or intuition">${ICON.spark}</button>
                         <button type="button" class="lh-block-actions__btn" data-block-action="custom" title="Ask a custom question about this block">${ICON.ask}</button>
+                        <button type="button" class="lh-block-actions__btn" data-block-action="insert-cursor" title="Insert into active note at cursor">${ICON.insert}</button>
                     `;
                     blockEl.appendChild(actions);
 
@@ -2069,16 +2208,35 @@ export class SidebarView {
         this.streamEl.addEventListener("click", (ev) => {
             const target = ev.target as HTMLElement;
 
-            // 1. Block-level hover action buttons (?, ↳, 🎯, 💡)
+            // 1. Block-level hover action buttons (?, ↳, 🎯, 💡, ⬇ insert)
             const blockBtn = target.closest("[data-block-action]") as HTMLElement | null;
             if (blockBtn) {
                 ev.preventDefault();
                 ev.stopPropagation();
-                if (!this.activeChatId) return;
-                const intent = blockBtn.dataset.blockAction as SideNoteIntent | undefined;
+                const rawAction = blockBtn.dataset.blockAction;
                 const blockEl = blockBtn.closest(".lh-step-block") as HTMLElement | null;
+                if (!rawAction || !blockEl) return;
+
+                if (rawAction === "insert-cursor") {
+                    const md = this.extractBlockMarkdown(blockEl);
+                    if (!md) return;
+                    const res = insertMarkdownAtCursor(md);
+                    if (res.ok) {
+                        blockBtn.innerHTML = ICON.check;
+                        setTimeout(() => {
+                            blockBtn.innerHTML = ICON.insert;
+                        }, 1200);
+                        showMessage("Inserted at cursor", 1800, "info");
+                    } else {
+                        showMessage(res.reason || "Could not insert into active note.", 3000, "info");
+                    }
+                    return;
+                }
+
+                if (!this.activeChatId) return;
+                const intent = rawAction as SideNoteIntent;
                 const msgEl = blockBtn.closest(".lh-msg--assistant[data-msg-id]") as HTMLElement | null;
-                if (!intent || !blockEl || !msgEl?.dataset.msgId) return;
+                if (!msgEl?.dataset.msgId) return;
 
                 const blockIndex = Number(blockEl.dataset.blockIdx ?? "0");
                 const rawQuote = this.extractBlockLatexText(blockEl);
@@ -2187,6 +2345,72 @@ export class SidebarView {
                 threadId: sn.id,
             });
         });
+    }
+
+    /** Convert a rendered assistant step block back into clean Markdown (preserving KaTeX, formatting, code). */
+    private extractBlockMarkdown(blockEl: HTMLElement): string {
+        const clone = blockEl.cloneNode(true) as HTMLElement;
+        clone.querySelectorAll(".lh-block-actions, .lh-sidenote-slot, .lh-sidenote").forEach((el) => el.remove());
+
+        const toMd = (node: Node): string => {
+            if (node.nodeType === Node.TEXT_NODE) {
+                return node.textContent ?? "";
+            }
+            if (node.nodeType !== Node.ELEMENT_NODE) return "";
+            const el = node as HTMLElement;
+            const tag = el.tagName;
+
+            if (el.classList.contains("katex")) {
+                const ann = el.querySelector('annotation[encoding="application/x-tex"]');
+                if (ann?.textContent) {
+                    const tex = ann.textContent.trim();
+                    const isDisplay = Boolean(el.closest(".lh-math-block, .katex-display"));
+                    return isDisplay ? `$$\n${tex}\n$$` : `$${tex}$`;
+                }
+            }
+            if (el.classList.contains("lh-math-block")) {
+                const ann = el.querySelector('annotation[encoding="application/x-tex"]');
+                if (ann?.textContent) {
+                    return `$$\n${ann.textContent.trim()}\n$$`;
+                }
+            }
+            if (tag === "BR") return "\n";
+            if (tag === "PRE") {
+                const codeEl = el.querySelector("code");
+                const langMatch = codeEl?.className.match(/language-([a-zA-Z0-9_+-]+)/);
+                const lang = langMatch ? langMatch[1] : "";
+                const code = (codeEl?.textContent ?? el.textContent ?? "").replace(/\n$/, "");
+                return `\`\`\`${lang}\n${code}\n\`\`\``;
+            }
+            if (tag === "CODE") {
+                return `\`${el.textContent ?? ""}\``;
+            }
+
+            const inner = Array.from(el.childNodes).map(toMd).join("");
+            if (tag === "STRONG" || tag === "B") return `**${inner}**`;
+            if (tag === "EM" || tag === "I") return `*${inner}*`;
+            if (tag === "DEL" || tag === "S") return `~~${inner}~~`;
+            if (tag === "A") {
+                const href = el.getAttribute("href");
+                return href ? `[${inner}](${href})` : inner;
+            }
+            if (/^H[1-6]$/.test(tag)) {
+                const level = Number(tag.slice(1));
+                return `${"#".repeat(level)} ${inner.trim()}`;
+            }
+            if (tag === "BLOCKQUOTE") {
+                return inner
+                    .trim()
+                    .split("\n")
+                    .map((line) => `> ${line}`)
+                    .join("\n");
+            }
+            return inner;
+        };
+
+        return toMd(clone)
+            .replace(/\n{3,}/g, "\n\n")
+            .trim();
     }
 
     private async copyTextToClipboard(text: string): Promise<boolean> {

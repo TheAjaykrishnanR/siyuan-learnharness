@@ -13,6 +13,8 @@
  * No create, update, append, rename, or delete endpoints are ever called or exposed.
  */
 
+import { getActiveEditor, insertContent } from "siyuan";
+
 import { fetchSyncPost, type IWebSocketData } from "siyuan";
 
 export interface SiyuanNotebook {
@@ -400,5 +402,50 @@ export function getActiveSiyuanDocId(): string | null {
         ".layout__wnd--active .protyle:not(.fn__none) .protyle-title, .layout__center .protyle:not(.fn__none) .protyle-title",
     ) as HTMLElement | null;
     return activeTitle?.dataset?.nodeId ?? null;
+}
+
+/**
+ * Insert Markdown into the currently active SiYuan note at the user's last cursor/selection position.
+ * Uses SiYuan's official `insertContent` API (which remembers the editor range even after focus moves
+ * to the LearnHarness sidebar) with a fallback to `getActiveEditor(false)?.insert(...)`.
+ */
+export function insertMarkdownAtCursor(markdown: string): { ok: boolean; reason?: string } {
+    const clean = markdown.trim();
+    if (!clean) {
+        return { ok: false, reason: "Nothing to insert." };
+    }
+
+    if (typeof insertContent === "function") {
+        try {
+            const res = insertContent({ data: clean, dataType: "markdown" });
+            if (res.status === "inserted") {
+                return { ok: true };
+            }
+            if (res.status === "readonly") {
+                return { ok: false, reason: "The active SiYuan note is read-only." };
+            }
+            if (res.status === "invalid-range" || res.status === "unsupported-range") {
+                return { ok: false, reason: "Click inside the active note to place your cursor first." };
+            }
+            if (res.status === "unsupported-content" || res.status === "empty-content") {
+                return { ok: false, reason: "Cannot insert this content at the current cursor position." };
+            }
+            // Fall through to getActiveEditor fallback on "no-editor"
+        } catch (err) {
+            console.warn("[LearnHarness] insertContent failed, trying fallback:", err);
+        }
+    }
+
+    try {
+        const editor = typeof getActiveEditor === "function" ? getActiveEditor(false) : undefined;
+        if (editor && typeof editor.insert === "function") {
+            editor.insert(clean, false, true);
+            return { ok: true };
+        }
+    } catch (err) {
+        console.warn("[LearnHarness] Active editor insert fallback failed:", err);
+    }
+
+    return { ok: false, reason: "Open a SiYuan note and place your cursor in it first." };
 }
 
