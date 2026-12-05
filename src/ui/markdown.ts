@@ -299,5 +299,5 @@ export function renderInlineMarkdown(text: string): string {
     const formatted = escapeHtml(mathProtected)
         .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
         .replace(/`([^`]+)`/g, "<code>$1</code>");
-    return restoreMath(formatted);
+    return `<span class="lh-inline-prose">${restoreMath(formatted)}</span>`;
 }

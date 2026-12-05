@@ -32,10 +32,15 @@ export interface ComposerPillsState {
     mechanicLabel: string;
 }
 
+export interface ModelPickerItem {
+    id: string;
+    label: string;
+}
+
 export interface ModelPickerGroup {
     providerId: string;
     providerLabel: string;
-    models: string[];
+    models: Array<string | ModelPickerItem>;
     activeProviderId: string;
     activeModelId: string;
 }
@@ -164,7 +169,7 @@ export class SiYuanBlockInput {
     private mount(): void {
         const pills = this.opts.getPillsState?.() ?? {
             modeLabel: "Teach mode",
-            modelLabel: "deepseek-chat",
+            modelLabel: "No AI model",
             mechanicLabel: "Quiz",
         };
 
@@ -809,12 +814,14 @@ export class SiYuanBlockInput {
                     <div class="lh-model-menu__group-label">${escapeHtml(g.providerLabel)}</div>
                     ${g.models
                         .map((m) => {
-                            const isActive = g.providerId === g.activeProviderId && m === g.activeModelId;
+                            const id = typeof m === "string" ? m : m.id;
+                            const label = typeof m === "string" ? m : m.label;
+                            const isActive = g.providerId === g.activeProviderId && id === g.activeModelId;
                             return `
                             <button type="button" class="lh-model-menu__item ${
                                 isActive ? "lh-model-menu__item--active" : ""
-                            }" data-model-provider="${escapeHtml(g.providerId)}" data-model-id="${escapeHtml(m)}">
-                                <span class="lh-model-menu__name">${escapeHtml(m)}</span>
+                            }" data-model-provider="${escapeHtml(g.providerId)}" data-model-id="${escapeHtml(id)}">
+                                <span class="lh-model-menu__name">${escapeHtml(label)}</span>
                                 <span class="lh-model-menu__check">${isActive ? CHECK_SVG : ""}</span>
                             </button>
                         `;
@@ -827,10 +834,10 @@ export class SiYuanBlockInput {
 
         this.modelMenuEl.innerHTML = `
             <div class="lh-model-menu__list">
-                ${groupsHtml || `<div class="lh-model-menu__empty">No models configured yet.</div>`}
+                ${groupsHtml || `<div class="lh-model-menu__empty">No AI providers configured in SiYuan Settings → AI.</div>`}
             </div>
             <div class="lh-model-menu__footer">
-                <button type="button" class="lh-model-menu__config-btn" data-model-action="open-settings">${SETTINGS_SVG}<span>Configure providers</span></button>
+                <button type="button" class="lh-model-menu__config-btn" data-model-action="open-settings">${SETTINGS_SVG}<span>SiYuan AI Settings</span></button>
             </div>
         `;
         this.modelMenuEl.classList.remove("fn__none");
@@ -1060,5 +1067,302 @@ export class SiYuanBlockInput {
             },
             true,
         );
+    }
+}
+
+export interface SiYuanMiniEditorOptions {
+    app: App;
+    placeholder?: string;
+    initialText?: string;
+    enableVoice?: boolean;
+    getSttModelId?: () => string;
+    onChange?: (markdown: string) => void;
+    onSubmit?: () => void;
+}
+
+/**
+ * Compact, reusable SiYuan Protyle (`lite: true`) textbox for Question Card
+ * Thinking & Free-Text inputs — same native SiYuan block feel, workspace grid,
+ * `[[` / `((` / `/` support, and optional inline monochrome Mic icon button.
+ */
+export class SiYuanMiniEditor {
+    private container: HTMLElement;
+    private opts: SiYuanMiniEditorOptions;
+    private protyleInstance: Protyle | null = null;
+    private wrapEl!: HTMLElement;
+    private editorHostEl!: HTMLElement;
+    private micBtnEl: HTMLButtonElement | null = null;
+    private voiceBarEl: HTMLElement | null = null;
+    private voiceCanvasEl: HTMLCanvasElement | null = null;
+    private voiceStatusEl: HTMLElement | null = null;
+    private liveVoiceTextNode: Text | null = null;
+    private liveVoicePrefix = "";
+    private observer: MutationObserver | null = null;
+
+    constructor(container: HTMLElement, opts: SiYuanMiniEditorOptions) {
+        this.container = container;
+        this.opts = opts;
+        this.mount();
+    }
+
+    public destroy(): void {
+        this.observer?.disconnect();
+        this.observer = null;
+        try {
+            this.protyleInstance?.destroy();
+        } catch {
+            // ignore
+        }
+        this.protyleInstance = null;
+    }
+
+    private newNodeId(): string {
+        const win = window as any;
+        if (win.Lute && typeof win.Lute.NewNodeID === "function") {
+            return win.Lute.NewNodeID();
+        }
+        return `${Date.now()}-${Math.random().toString(36).slice(2, 9).padEnd(7, "a")}`;
+    }
+
+    private createParagraphHtml(text = ""): string {
+        const id = this.newNodeId();
+        return `<div data-node-id="${id}" data-type="NodeParagraph" class="p"><div contenteditable="true" spellcheck="false">${escapeHtml(text)}</div><div class="protyle-attr" contenteditable="false">\u200B</div></div>`;
+    }
+
+    private getWysiwygEl(): HTMLElement | null {
+        return (
+            (this.protyleInstance?.protyle?.wysiwyg?.element as HTMLElement | undefined) ??
+            (this.editorHostEl?.querySelector(".protyle-wysiwyg") as HTMLElement | null)
+        );
+    }
+
+    public getValue(): string {
+        const wysiwyg = this.getWysiwygEl();
+        if (!wysiwyg) return "";
+        const clone = wysiwyg.cloneNode(true) as HTMLElement;
+        clone.querySelectorAll(".protyle-attr, .protyle-action").forEach((el) => el.remove());
+        const win = window as any;
+        if (win.Lute && typeof win.Lute.New === "function") {
+            try {
+                const lute = win.Lute.New();
+                const md = String(lute.BlockDOM2StdMd(clone.innerHTML) ?? "").trim();
+                if (md) return md;
+            } catch {
+                // fallback
+            }
+        }
+        return (clone.innerText ?? clone.textContent ?? "").replace(/\u200B/g, "").trim();
+    }
+
+    private syncEmpty(): void {
+        const hasText = this.getValue().length > 0;
+        this.editorHostEl.classList.toggle("lh-mini-protyle__editor--empty", !hasText);
+    }
+
+    private syncWorkspaceGrid(): void {
+        try {
+            const inner = Array.from(
+                this.editorHostEl.querySelectorAll(".protyle, .protyle-content, .protyle-wysiwyg"),
+            ) as HTMLElement[];
+            for (const el of inner) {
+                const cs = window.getComputedStyle(el);
+                if (cs.backgroundImage && cs.backgroundImage !== "none") return;
+            }
+            const target = this.getWysiwygEl() ?? this.editorHostEl;
+            const candidates = Array.from(
+                document.querySelectorAll(
+                    ".layout__center .protyle-wysiwyg, .layout__center .protyle-content, .layout__center .protyle",
+                ),
+            ) as HTMLElement[];
+            for (const el of candidates) {
+                if (this.wrapEl.contains(el)) continue;
+                const cs = window.getComputedStyle(el);
+                if (cs.backgroundImage && cs.backgroundImage !== "none") {
+                    target.style.backgroundImage = cs.backgroundImage;
+                    target.style.backgroundSize = cs.backgroundSize;
+                    target.style.backgroundPosition = cs.backgroundPosition;
+                    target.style.backgroundRepeat = cs.backgroundRepeat;
+                    return;
+                }
+            }
+        } catch {
+            // ignore
+        }
+    }
+
+    private mount(): void {
+        this.wrapEl = document.createElement("div");
+        this.wrapEl.className = "lh-mini-protyle";
+        this.wrapEl.innerHTML = `
+            <div class="lh-mini-protyle__row">
+                <div class="lh-mini-protyle__editor" data-placeholder="${escapeHtml(this.opts.placeholder ?? "")}"></div>
+                ${
+                    this.opts.enableVoice
+                        ? `<button type="button" class="lh-composer-icon-btn lh-mini-protyle__mic" title="Voice input (local)">${MIC_ICON_SVG}</button>`
+                        : ""
+                }
+            </div>
+            ${
+                this.opts.enableVoice
+                    ? `
+                <div class="lh-voice-bar lh-voice-bar--question fn__none">
+                    <canvas class="lh-voice-waveform"></canvas>
+                    <span class="lh-voice-status">Listening...</span>
+                </div>
+            `
+                    : ""
+            }
+        `;
+        this.container.innerHTML = "";
+        this.container.appendChild(this.wrapEl);
+
+        this.editorHostEl = this.wrapEl.querySelector(".lh-mini-protyle__editor") as HTMLElement;
+        this.micBtnEl = this.wrapEl.querySelector(".lh-mini-protyle__mic") as HTMLButtonElement | null;
+        this.voiceBarEl = this.wrapEl.querySelector(".lh-voice-bar") as HTMLElement | null;
+        this.voiceCanvasEl = this.wrapEl.querySelector(".lh-voice-waveform") as HTMLCanvasElement | null;
+        this.voiceStatusEl = this.wrapEl.querySelector(".lh-voice-status") as HTMLElement | null;
+
+        const rootId = this.newNodeId();
+        const setupEditable = (p: Protyle) => {
+            try {
+                p.enable();
+            } catch {
+                // ignore
+            }
+            const raw = p.protyle;
+            if (!raw) return;
+            raw.disabled = false;
+            if (!raw.block) {
+                raw.block = { id: rootId, rootID: rootId, showAll: true, mode: 0, blockCount: 1, action: [] };
+            }
+            const w = raw.wysiwyg?.element;
+            if (w) {
+                w.setAttribute("contenteditable", "true");
+                if (!w.querySelector("[data-node-id]")) {
+                    w.innerHTML = this.createParagraphHtml(this.opts.initialText ?? "");
+                } else if (this.opts.initialText && !this.getValue()) {
+                    w.innerHTML = this.createParagraphHtml(this.opts.initialText);
+                }
+            }
+            this.syncWorkspaceGrid();
+            this.syncEmpty();
+        };
+
+        try {
+            this.protyleInstance = new Protyle(this.opts.app, this.editorHostEl, {
+                blockId: "",
+                lite: true,
+                mode: "wysiwyg",
+                action: [],
+                render: {
+                    background: false,
+                    title: false,
+                    titleShowTop: false,
+                    gutter: false,
+                    scroll: false,
+                    breadcrumb: false,
+                    breadcrumbDocName: false,
+                },
+                after: (p) => setupEditable(p),
+            });
+            setupEditable(this.protyleInstance);
+        } catch {
+            this.editorHostEl.innerHTML = `<div class="protyle-wysiwyg">${this.createParagraphHtml(this.opts.initialText ?? "")}</div>`;
+            this.syncEmpty();
+        }
+
+        const emitChange = () => {
+            this.syncEmpty();
+            this.opts.onChange?.(this.getValue());
+        };
+        this.editorHostEl.addEventListener("input", emitChange);
+        this.editorHostEl.addEventListener("focusin", () => this.syncWorkspaceGrid());
+        this.observer = new MutationObserver(emitChange);
+        this.observer.observe(this.editorHostEl, { childList: true, subtree: true, characterData: true });
+
+        this.editorHostEl.addEventListener(
+            "keydown",
+            (e: KeyboardEvent) => {
+                if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    this.opts.onSubmit?.();
+                }
+            },
+            true,
+        );
+
+        this.micBtnEl?.addEventListener("click", (e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            void this.handleMicClick();
+        });
+    }
+
+    private updateLiveVoice(text: string): void {
+        const clean = text.trim();
+        if (!clean) return;
+        const w = this.getWysiwygEl();
+        if (!w) return;
+        if (!this.liveVoiceTextNode || !w.contains(this.liveVoiceTextNode)) {
+            const editables = w.querySelectorAll('[contenteditable="true"]');
+            let target = (editables.length > 0 ? editables[editables.length - 1] : null) as HTMLElement | null;
+            if (!target) {
+                w.innerHTML = this.createParagraphHtml("");
+                target = w.querySelector('[contenteditable="true"]') as HTMLElement | null;
+            }
+            if (!target) return;
+            const existing = (target.textContent ?? "").replace(/\u200B/g, "");
+            this.liveVoicePrefix = existing.length > 0 && !/\s$/.test(existing) ? " " : "";
+            this.liveVoiceTextNode = document.createTextNode(`${this.liveVoicePrefix}${clean}`);
+            target.appendChild(this.liveVoiceTextNode);
+        } else {
+            this.liveVoiceTextNode.data = `${this.liveVoicePrefix}${clean}`;
+        }
+        this.syncEmpty();
+        this.opts.onChange?.(this.getValue());
+    }
+
+    private async handleMicClick(): Promise<void> {
+        if (!this.micBtnEl || this.micBtnEl.classList.contains("lh-mic-btn--busy")) return;
+        if (localStt.isRecording()) {
+            this.micBtnEl.classList.remove("lh-mic-btn--recording");
+            this.micBtnEl.classList.add("lh-mic-btn--busy");
+            if (this.voiceStatusEl) this.voiceStatusEl.textContent = "Finishing...";
+            try {
+                await localStt.stopLiveSession();
+            } catch (err: any) {
+                showMessage(`Voice error: ${err?.message ?? String(err)}`, 4000, "error");
+            } finally {
+                this.liveVoiceTextNode = null;
+                this.liveVoicePrefix = "";
+                this.micBtnEl.classList.remove("lh-mic-btn--busy");
+                this.micBtnEl.title = "Voice input (local)";
+                this.voiceBarEl?.classList.add("fn__none");
+            }
+        } else {
+            try {
+                this.liveVoiceTextNode = null;
+                this.liveVoicePrefix = "";
+                this.voiceBarEl?.classList.remove("fn__none");
+                if (this.voiceStatusEl) this.voiceStatusEl.textContent = "Loading Oído...";
+                await localStt.startLiveSession({
+                    modelId: this.opts.getSttModelId?.(),
+                    canvas: this.voiceCanvasEl,
+                    onPartial: (t) => this.updateLiveVoice(t),
+                    onFinal: (t) => this.updateLiveVoice(t),
+                    onStatus: (st) => {
+                        if (st.message && this.voiceStatusEl) this.voiceStatusEl.textContent = st.message;
+                    },
+                    onError: (err) => showMessage(`Voice error: ${err.message}`, 4000, "error"),
+                });
+                this.micBtnEl.classList.add("lh-mic-btn--recording");
+                this.micBtnEl.title = "Stop recording";
+            } catch (err: any) {
+                this.liveVoiceTextNode = null;
+                this.voiceBarEl?.classList.add("fn__none");
+                showMessage(`Voice error: ${err?.message ?? String(err)}`, 4000, "error");
+            }
+        }
     }
 }

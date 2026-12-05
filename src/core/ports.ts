@@ -18,37 +18,11 @@ import type {
 
 export type ProviderId = string;
 
-export interface CustomProviderConfig {
-    id: string;
-    name: string;
-    baseUrl: string;
-    apiKey: string;
-    model: string;
-    cachedModels?: string[];
-}
-
 export interface PluginSettings {
-    /** Active LLM provider for Prober / Teacher / Practice */
+    /** Selected SiYuan AI provider ID (from SiYuan Settings -> AI) */
     activeProvider: ProviderId;
-    /** DeepSeek configuration */
-    deepseekApiKey: string;
-    deepseekModel: string;
-    deepseekBaseUrl: string;
-    /** Google Gemini configuration */
-    geminiApiKey: string;
-    geminiModel: string;
-    geminiBaseUrl: string;
-    /** Custom / OpenAI-compatible or SiYuan AI fallback */
-    customApiKey: string;
-    customModel: string;
-    customBaseUrl: string;
-    /** Arbitrary user-added OpenAI-compatible custom providers */
-    customProviders?: CustomProviderConfig[];
-    useSiyuanAiFallback: boolean;
-    /** Cached available models fetched from API keys */
-    cachedDeepseekModels?: string[];
-    cachedGeminiModels?: string[];
-    cachedCustomModels?: string[];
+    /** Selected model ID/name within the active SiYuan AI provider */
+    activeModel: string;
     /** Pedagogical preferences */
     quizzingMechanic: "quiz" | "explain";
     /** Proactive read-only SiYuan note search during probing & teaching */
@@ -64,28 +38,8 @@ export interface PluginSettings {
 }
 
 export const DEFAULT_PLUGIN_SETTINGS: PluginSettings = {
-    activeProvider: "deepseek",
-    deepseekApiKey: "",
-    deepseekModel: "deepseek-chat",
-    deepseekBaseUrl: "https://api.deepseek.com/v1",
-    geminiApiKey: "",
-    geminiModel: "gemini-2.5-flash",
-    geminiBaseUrl: "https://generativelanguage.googleapis.com/v1beta/openai",
-    customApiKey: "",
-    customModel: "gpt-4o",
-    customBaseUrl: "https://api.openai.com/v1",
-    customProviders: [],
-    useSiyuanAiFallback: true,
-    cachedDeepseekModels: ["deepseek-chat", "deepseek-reasoner"],
-    cachedGeminiModels: [
-        "gemini-2.5-flash",
-        "gemini-2.5-pro",
-        "gemini-2.0-flash",
-        "gemini-2.0-flash-lite",
-        "gemini-1.5-flash",
-        "gemini-1.5-pro",
-    ],
-    cachedCustomModels: [],
+    activeProvider: "",
+    activeModel: "",
     quizzingMechanic: "quiz",
     proactiveSiyuanNoteSearch: true,
     graphToolsEnabled: true,

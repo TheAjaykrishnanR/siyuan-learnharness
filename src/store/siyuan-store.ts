@@ -117,8 +117,13 @@ export class SiYuanHarnessStores {
             },
 
             saveChat: (record: ChatRecord): void => {
+                const existing = this.chats.get(record.id);
+                const cloned = structuredClone(record);
+                if (existing?.tree && (!cloned.tree || (existing.tree.version ?? 0) > (cloned.tree.version ?? 0))) {
+                    cloned.tree = structuredClone(existing.tree);
+                }
                 const updated: ChatRecord = {
-                    ...structuredClone(record),
+                    ...cloned,
                     updatedAt: new Date().toISOString(),
                     version: 1,
                 };
@@ -241,6 +246,11 @@ export class SiYuanHarnessStores {
         return () => this.listeners.delete(listener);
     }
 
+    /** Zero-copy read-only lookup for UI rendering (avoids structuredClone on large chats). */
+    public peekChat(id: string): Readonly<ChatRecord> | null {
+        return this.chats.get(id) ?? null;
+    }
+
     public notify(): void {
         for (const fn of this.listeners) {
             try {
@@ -255,7 +265,29 @@ export class SiYuanHarnessStores {
         try {
             const rawSettings = await this.plugin.loadData(STORAGE_SETTINGS);
             if (rawSettings && typeof rawSettings === "object") {
-                this.settings = { ...DEFAULT_PLUGIN_SETTINGS, ...(rawSettings as Partial<PluginSettings>) };
+                const r = rawSettings as Partial<PluginSettings>;
+                this.settings = {
+                    activeProvider: typeof r.activeProvider === "string" ? r.activeProvider : DEFAULT_PLUGIN_SETTINGS.activeProvider,
+                    activeModel: typeof r.activeModel === "string" ? r.activeModel : DEFAULT_PLUGIN_SETTINGS.activeModel,
+                    quizzingMechanic: r.quizzingMechanic === "explain" ? "explain" : DEFAULT_PLUGIN_SETTINGS.quizzingMechanic,
+                    proactiveSiyuanNoteSearch:
+                        typeof r.proactiveSiyuanNoteSearch === "boolean"
+                            ? r.proactiveSiyuanNoteSearch
+                            : DEFAULT_PLUGIN_SETTINGS.proactiveSiyuanNoteSearch,
+                    graphToolsEnabled:
+                        typeof r.graphToolsEnabled === "boolean"
+                            ? r.graphToolsEnabled
+                            : DEFAULT_PLUGIN_SETTINGS.graphToolsEnabled,
+                    extractionChunkTokens:
+                        typeof r.extractionChunkTokens === "number"
+                            ? r.extractionChunkTokens
+                            : DEFAULT_PLUGIN_SETTINGS.extractionChunkTokens,
+                    autoExtractGraph:
+                        typeof r.autoExtractGraph === "boolean"
+                            ? r.autoExtractGraph
+                            : DEFAULT_PLUGIN_SETTINGS.autoExtractGraph,
+                    sttModel: typeof r.sttModel === "string" ? r.sttModel : DEFAULT_PLUGIN_SETTINGS.sttModel,
+                };
             }
         } catch (err) {
             console.warn("[LearnHarness] Could not load settings, using defaults:", err);

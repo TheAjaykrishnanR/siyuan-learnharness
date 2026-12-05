@@ -670,6 +670,18 @@ export class SessionRunner {
                     const result = await tool.execute(call.id, preparedArgs);
                     if (ctrl.signal.aborted) break;
 
+                    // Sync any out-of-band mutations performed by the tool (e.g. plan_init -> saveTree)
+                    // so saving the toolResult below never overwrites the updated plan tree or side notes.
+                    const latestAfterTool = this.deps.chatStore.getChat(chatId);
+                    if (latestAfterTool) {
+                        if (latestAfterTool.tree) {
+                            freshRecord.tree = latestAfterTool.tree;
+                        }
+                        if (latestAfterTool.sideNotes) {
+                            freshRecord.sideNotes = latestAfterTool.sideNotes;
+                        }
+                    }
+
                     if (result.terminal && !result.isError) {
                         // Do not append a toolResult yet for question tools (probe, recall, quiz, explain, ask_user_question):
                         // the learner's answer IS the toolResult!

@@ -512,16 +512,31 @@ export function createQuestionTools(ctx: {
         return null;
     };
 
+    const stripRecommendedTag = (options: unknown): unknown => {
+        if (!Array.isArray(options)) return options;
+        return options.map((opt) => {
+            if (!opt || typeof opt !== "object") return opt;
+            const o = opt as Record<string, unknown>;
+            if (typeof o.label === "string") {
+                return {
+                    ...o,
+                    label: o.label.replace(/\s*\(recommended\)\s*$/i, "").trim(),
+                };
+            }
+            return opt;
+        });
+    };
+
     const askTool: AgentToolDefinition = {
         name: "ask_user_question",
         description:
-            "Ask the learner a single ungraded question (goal clarification, preferences, or off-map discussion) and wait for their response. Ends your turn.",
+            "STRICTLY for ungraded goal/preference/logistics questions (e.g. 'Which question should we tackle first?'). NEVER use ask_user_question to test knowledge, check understanding, or ask math/physics/concept questions — ALWAYS use `probe`/`recall` (Prober) or `quiz`/`explain` (Teacher) for those! Never append '(Recommended)' to any option label. Ends your turn.",
         parameters: askInputSchema,
         prepareArguments: (raw) => {
             if (!raw || typeof raw !== "object") return raw;
             const obj = raw as Record<string, unknown>;
             if ("options" in obj) {
-                return { ...obj, options: parseOptionsIfString(obj.options as any) };
+                return { ...obj, options: stripRecommendedTag(parseOptionsIfString(obj.options as any)) };
             }
             return raw;
         },

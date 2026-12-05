@@ -1,10 +1,15 @@
 /**
- * Browser-native Streaming & Non-Streaming LLM Client for:
- *  - DeepSeek API (deepseek-chat, deepseek-reasoner with reasoning_content support)
- *  - Google Gemini API (OpenAI-compatible endpoint & native Gemini API support)
- *  - Custom OpenAI-compatible endpoints & SiYuan's built-in AI settings fallback
+ * Browser-native Streaming LLM Client backed by SiYuan's built-in AI Providers
+ * (`window.siyuan.config.ai.providers`, with legacy `ai.openAI` fallback).
+ *
+ * Supports all SiYuan AI provider protocols:
+ *  - openai (OpenAI Chat Completions API, DeepSeek, OpenRouter, Gemini OpenAI-compat, Ollama, etc.)
+ *  - openai-responses (OpenAI Responses API)
+ *  - anthropic-messages (Anthropic Messages API)
+ *  - gemini-interactions (Google Gemini Interactions API)
  */
 
+import type { Config } from "siyuan";
 import type {
     AssistantContentBlock,
     LhAssistantMessage,
@@ -16,236 +21,282 @@ import type { PluginSettings, ProviderId } from "../core/ports";
 import { randomHex } from "../core/schema";
 import type { AgentToolDefinition } from "./tools";
 
-export interface ResolvedModelConfig {
-    provider: ProviderId;
-    apiKey: string;
-    model: string;
-    baseUrl: string;
+export type SiyuanAiProtocol =
+    | "openai"
+    | "openai-responses"
+    | "anthropic-messages"
+    | "gemini-interactions";
+
+export interface SiyuanProviderModel {
+    id: string;
+    name: string;
+    displayName: string;
+    contextLength?: number;
 }
 
-export interface AvailableModelItem {
+export interface SiyuanResolvedProvider {
     id: string;
-    name?: string;
-    description?: string;
+    displayName: string;
+    baseUrl: string;
+    apiKey: string;
+    protocol: SiyuanAiProtocol;
+    headers?: Record<string, string>;
+    requestTimeout?: number;
+    unsupportedAuth: boolean;
+    models: SiyuanProviderModel[];
+}
+
+export interface ResolvedModelConfig {
+    provider: ProviderId;
+    providerName: string;
+    apiKey: string;
+    /** API model name sent on the wire (e.g. "gpt-4o", "deepseek-chat") */
+    model: string;
+    /** SiYuan model identifier used for selection matching */
+    modelId: string;
+    /** Human-readable model label */
+    modelLabel: string;
+    baseUrl: string;
+    protocol: SiyuanAiProtocol;
+    headers?: Record<string, string>;
+    requestTimeout?: number;
+    unsupportedAuth?: boolean;
+}
+
+function getSiyuanConfig(): Partial<Config.IConf> | undefined {
+    return (window as any)?.siyuan?.config as Partial<Config.IConf> | undefined;
+}
+
+/** Resolve SiYuan {{secrets.NAME}} and {{vars.NAME}} placeholders if present. */
+function resolveSiyuanPlaceholders(raw: string | undefined): string {
+    if (!raw) return "";
+    if (!raw.includes("{{")) return raw;
+
+    const conf = getSiyuanConfig();
+    const secrets = conf?.secrets?.items ?? [];
+    const vars = conf?.variables?.items ?? [];
+
+    return raw.replace(/\{\{\s*(secrets|vars)\.([A-Za-z0-9_.-]+)\s*\}\}/g, (match, kind, name) => {
+        if (kind === "secrets") {
+            const hit = secrets.find((s) => s?.name === name);
+            return hit?.value ?? match;
+        }
+        const hit = vars.find((v) => v?.name === name);
+        return hit?.value ?? match;
+    });
+}
+
+function normalizeProtocol(protocol: string | undefined): SiyuanAiProtocol {
+    switch ((protocol || "").trim().toLowerCase()) {
+        case "anthropic-messages":
+            return "anthropic-messages";
+        case "openai-responses":
+            return "openai-responses";
+        case "gemini-interactions":
+            return "gemini-interactions";
+        default:
+            return "openai";
+    }
+}
+
+function resolveHeaders(raw?: Record<string, string>): Record<string, string> | undefined {
+    if (!raw || typeof raw !== "object") return undefined;
+    const out: Record<string, string> = {};
+    for (const [k, v] of Object.entries(raw)) {
+        const key = k.trim();
+        if (!key || typeof v !== "string") continue;
+        out[key] = resolveSiyuanPlaceholders(v);
+    }
+    return Object.keys(out).length > 0 ? out : undefined;
+}
+
+function isLocalEndpoint(baseUrl: string): boolean {
+    try {
+        const u = new URL(baseUrl);
+        return u.hostname === "localhost" || u.hostname === "127.0.0.1" || u.hostname === "::1" || u.hostname.endsWith(".local");
+    } catch {
+        return false;
+    }
 }
 
 /**
- * Fetch available models dynamically from the provider API key and endpoint.
+ * Read enabled AI providers and models from SiYuan's own AI settings (`window.siyuan.config.ai.providers`).
+ * Falls back to legacy `window.siyuan.config.ai.openAI` on older SiYuan versions.
  */
-export async function fetchAvailableModels(
-    provider: ProviderId,
-    apiKey: string,
-    baseUrl?: string,
-): Promise<AvailableModelItem[]> {
-    const key = apiKey.trim();
-    if (!key && provider !== "custom") {
-        throw new Error(`API key is required to fetch available ${provider} models.`);
-    }
+export function getSiyuanAiProviders(): SiyuanResolvedProvider[] {
+    const conf = getSiyuanConfig();
+    const ai = conf?.ai as (Config.IAI & { openAI?: { apiKey?: string; apiBaseURL?: string; apiModel?: string } }) | undefined;
+    const rawProviders = Array.isArray(ai?.providers) ? ai.providers : [];
 
-    if (provider === "deepseek") {
-        let ep = (baseUrl || "https://api.deepseek.com/v1").replace(/\/+$/, "");
-        if (!ep.endsWith("/models")) {
-            ep = `${ep}/models`;
-        }
-
-        const res = await fetch(ep, {
-            method: "GET",
-            headers: {
-                Authorization: `Bearer ${key}`,
-            },
-        });
-
-        if (!res.ok) {
-            const err = await res.text().catch(() => "");
-            throw new Error(`DeepSeek API error (${res.status}): ${err || res.statusText}`);
-        }
-
-        const json = await res.json();
-        const list = Array.isArray(json?.data) ? json.data : [];
-        const models: AvailableModelItem[] = list
-            .map((m: any) => {
-                const id = String(m?.id || "").trim();
-                let name = id;
-                if (id === "deepseek-chat") name = "deepseek-chat (V3)";
-                else if (id === "deepseek-reasoner") name = "deepseek-reasoner (R1 Thinking)";
-                return { id, name };
+    const out: SiyuanResolvedProvider[] = [];
+    for (const p of rawProviders) {
+        if (!p || p.enabled === false) continue;
+        const rawModels = Array.isArray(p.models) ? p.models : [];
+        const models: SiyuanProviderModel[] = rawModels
+            .filter((m) => m && m.enabled !== false && (m.name || m.id))
+            .map((m) => {
+                const name = String(m.name || m.id || "").trim();
+                const id = String(m.id || name).trim();
+                const displayName = String(m.displayName || name || id).trim();
+                return {
+                    id,
+                    name,
+                    displayName,
+                    contextLength: m.contextLength,
+                };
             })
-            .filter((m: AvailableModelItem) => Boolean(m.id));
+            .filter((m) => Boolean(m.name));
 
-        if (models.length === 0) {
-            return [
-                { id: "deepseek-chat", name: "deepseek-chat (V3)" },
-                { id: "deepseek-reasoner", name: "deepseek-reasoner (R1 Thinking)" },
-            ];
-        }
-        return models;
-    }
+        if (models.length === 0) continue;
 
-    if (provider === "gemini") {
-        const isCustomBase = baseUrl && !baseUrl.includes("generativelanguage.googleapis.com");
-        if (isCustomBase) {
-            let ep = baseUrl.replace(/\/+$/, "");
-            if (!ep.endsWith("/models")) ep = `${ep}/models`;
-            const res = await fetch(ep, {
-                headers: { Authorization: `Bearer ${key}` },
-            });
-            if (!res.ok) {
-                const err = await res.text().catch(() => "");
-                throw new Error(`Gemini custom endpoint error (${res.status}): ${err || res.statusText}`);
-            }
-            const json = await res.json();
-            const list = Array.isArray(json?.data) ? json.data : Array.isArray(json?.models) ? json.models : [];
-            return list
-                .map((m: any) => {
-                    const id = String(m?.id || m?.name || "").replace(/^models\//, "");
-                    return { id, name: m?.displayName || id };
-                })
-                .filter((m: AvailableModelItem) => Boolean(m.id));
-        }
+        const apiKey = resolveSiyuanPlaceholders(p.apiKey).trim();
+        const baseUrl = resolveSiyuanPlaceholders(p.baseURL).trim().replace(/\/+$/, "");
+        const authType = String(p.authType || "").trim().toLowerCase();
+        const unsupportedAuth = Boolean(authType && authType !== "apikey" && authType !== "api_key" && !apiKey);
 
-        // Native Google Gemini API endpoint
-        let models: AvailableModelItem[] = [];
-        try {
-            const url = `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(key)}`;
-            const res = await fetch(url);
-            if (res.ok) {
-                const json = await res.json();
-                if (Array.isArray(json?.models)) {
-                    models = json.models
-                        .filter((m: any) => {
-                            const name = String(m?.name || "").replace(/^models\//, "");
-                            if (name.includes("embedding") || name.includes("aqa") || name.includes("imagen")) return false;
-                            const methods = Array.isArray(m?.supportedGenerationMethods) ? m.supportedGenerationMethods : [];
-                            return methods.includes("generateContent") || name.startsWith("gemini");
-                        })
-                        .map((m: any) => {
-                            const id = String(m?.name || "").replace(/^models\//, "");
-                            const displayName = m?.displayName ? `${id} (${m.displayName})` : id;
-                            return { id, name: displayName };
-                        });
-                }
-            } else {
-                const err = await res.text().catch(() => "");
-                throw new Error(`Google API error (${res.status}): ${err || res.statusText}`);
-            }
-        } catch (nativeErr: any) {
-            // Fallback to OpenAI-compatible Gemini endpoint
-            const ep = "https://generativelanguage.googleapis.com/v1beta/openai/models";
-            const res = await fetch(ep, {
-                headers: { Authorization: `Bearer ${key}` },
-            });
-            if (res.ok) {
-                const json = await res.json();
-                const list = Array.isArray(json?.data) ? json.data : [];
-                models = list
-                    .map((m: any) => {
-                        const id = String(m?.id || "").replace(/^models\//, "");
-                        return { id, name: id };
-                    })
-                    .filter((m: AvailableModelItem) => Boolean(m.id) && m.id.startsWith("gemini"));
-            } else {
-                throw nativeErr || new Error("Failed to fetch Gemini models.");
-            }
-        }
-
-        // Sort models so newer / primary models come first
-        const priority = [
-            "gemini-2.5-flash",
-            "gemini-2.5-pro",
-            "gemini-2.0-flash",
-            "gemini-2.0-flash-lite",
-            "gemini-1.5-flash",
-            "gemini-1.5-pro",
-        ];
-        models.sort((a, b) => {
-            const aIdx = priority.findIndex((p) => a.id.startsWith(p));
-            const bIdx = priority.findIndex((p) => b.id.startsWith(p));
-            if (aIdx !== -1 && bIdx !== -1) return aIdx - bIdx;
-            if (aIdx !== -1) return -1;
-            if (bIdx !== -1) return 1;
-            return a.id.localeCompare(b.id);
+        out.push({
+            id: String(p.id || p.displayName || "provider").trim(),
+            displayName: String(p.displayName || p.id || "SiYuan Provider").trim(),
+            baseUrl,
+            apiKey,
+            protocol: normalizeProtocol(p.protocol),
+            headers: resolveHeaders(p.headers),
+            requestTimeout: typeof p.requestTimeout === "number" && p.requestTimeout > 0 ? p.requestTimeout : undefined,
+            unsupportedAuth,
+            models,
         });
-
-        return models;
     }
 
-    // Custom / OpenAI
-    let ep = (baseUrl || "https://api.openai.com/v1").replace(/\/+$/, "");
-    if (!ep.endsWith("/models")) ep = `${ep}/models`;
-    const res = await fetch(ep, {
-        headers: key ? { Authorization: `Bearer ${key}` } : {},
-    });
-    if (!res.ok) {
-        const err = await res.text().catch(() => "");
-        throw new Error(`Custom endpoint error (${res.status}): ${err || res.statusText}`);
+    // Legacy SiYuan (< multi-provider) fallback: window.siyuan.config.ai.openAI
+    if (out.length === 0 && ai?.openAI) {
+        const legacy = ai.openAI;
+        const apiKey = resolveSiyuanPlaceholders(legacy.apiKey).trim();
+        const baseUrl = resolveSiyuanPlaceholders(legacy.apiBaseURL || "https://api.openai.com/v1")
+            .trim()
+            .replace(/\/+$/, "");
+        const modelName = String(legacy.apiModel || "gpt-4o").trim();
+        if (apiKey || isLocalEndpoint(baseUrl)) {
+            out.push({
+                id: "siyuan-openai",
+                displayName: "SiYuan OpenAI",
+                baseUrl,
+                apiKey,
+                protocol: "openai",
+                unsupportedAuth: false,
+                models: [{ id: modelName, name: modelName, displayName: modelName }],
+            });
+        }
     }
-    const json = await res.json();
-    const list = Array.isArray(json?.data) ? json.data : Array.isArray(json) ? json : [];
-    const models = list
-        .map((m: any) => {
-            const id = typeof m === "string" ? m : String(m?.id || "");
-            return { id, name: id };
-        })
-        .filter((m: AvailableModelItem) => Boolean(m.id));
-    models.sort((a: AvailableModelItem, b: AvailableModelItem) => a.id.localeCompare(b.id));
-    return models;
+
+    return out;
 }
 
-/** Resolve the active provider credentials from PluginSettings, with optional fallback to SiYuan's built-in AI settings. */
+function matchModelInProvider(
+    provider: SiyuanResolvedProvider,
+    modelRef: string | undefined,
+): SiyuanProviderModel | undefined {
+    const ref = (modelRef || "").trim();
+    if (!ref) return undefined;
+    return provider.models.find(
+        (m) =>
+            m.id === ref ||
+            m.name === ref ||
+            `${provider.id}/${m.id}` === ref ||
+            `${provider.id}/${m.name}` === ref,
+    );
+}
+
+function findProviderModelByGlobalId(
+    providers: readonly SiyuanResolvedProvider[],
+    globalModelId: string | undefined,
+): { provider: SiyuanResolvedProvider; model: SiyuanProviderModel } | undefined {
+    const ref = (globalModelId || "").trim();
+    if (!ref) return undefined;
+
+    for (const p of providers) {
+        const m = matchModelInProvider(p, ref);
+        if (m) return { provider: p, model: m };
+    }
+    return undefined;
+}
+
+function toResolvedConfig(provider: SiyuanResolvedProvider, model: SiyuanProviderModel): ResolvedModelConfig {
+    return {
+        provider: provider.id,
+        providerName: provider.displayName,
+        apiKey: provider.apiKey,
+        model: model.name,
+        modelId: model.id,
+        modelLabel: model.displayName || model.name,
+        baseUrl: provider.baseUrl,
+        protocol: provider.protocol,
+        headers: provider.headers,
+        requestTimeout: provider.requestTimeout,
+        unsupportedAuth: provider.unsupportedAuth,
+    };
+}
+
+/**
+ * Resolve the active provider & model from SiYuan's AI configuration.
+ * Precedence:
+ *  1. Chat-level override (`override.provider` / `override.modelId`)
+ *  2. LearnHarness remembered picker selection (`settings.activeProvider` / `settings.activeModel`)
+ *  3. SiYuan's built-in Agent or Editing default model (`config.ai.agent.modelId` / `config.ai.editing.modelId`)
+ *  4. First enabled API-key/local provider & model in SiYuan Settings -> AI
+ */
 export function resolveModelConfig(
     settings: PluginSettings,
     override?: { provider?: ProviderId; modelId?: string },
 ): ResolvedModelConfig {
-    const provider = override?.provider ?? settings.activeProvider;
+    const providers = getSiyuanAiProviders();
+    if (providers.length === 0) {
+        return {
+            provider: "",
+            providerName: "",
+            apiKey: "",
+            model: "",
+            modelId: "",
+            modelLabel: "",
+            baseUrl: "",
+            protocol: "openai",
+        };
+    }
 
-    if (provider === "deepseek") {
-        let apiKey = settings.deepseekApiKey.trim();
-        let baseUrl = (settings.deepseekBaseUrl || "https://api.deepseek.com/v1").replace(/\/+$/, "");
-        let model = override?.modelId || settings.deepseekModel || "deepseek-chat";
-        if (!apiKey && settings.useSiyuanAiFallback) {
-            const syOpenAI = (window as any)?.siyuan?.config?.ai?.openAI;
-            if (syOpenAI?.apiKey) {
-                apiKey = String(syOpenAI.apiKey).trim();
-                if (syOpenAI.apiBaseURL && String(syOpenAI.apiBaseURL).includes("deepseek")) {
-                    baseUrl = String(syOpenAI.apiBaseURL).replace(/\/+$/, "");
-                }
+    const tryPick = (providerId?: string, modelRef?: string): ResolvedModelConfig | null => {
+        if (providerId) {
+            const p = providers.find((item) => item.id === providerId);
+            if (p) {
+                const m = matchModelInProvider(p, modelRef) ?? p.models[0];
+                if (m) return toResolvedConfig(p, m);
             }
         }
-        return { provider, apiKey, model, baseUrl };
-    }
-
-    if (provider === "gemini") {
-        const apiKey = settings.geminiApiKey.trim();
-        const baseUrl = (
-            settings.geminiBaseUrl || "https://generativelanguage.googleapis.com/v1beta/openai"
-        ).replace(/\/+$/, "");
-        const model = override?.modelId || settings.geminiModel || "gemini-2.5-flash";
-        return { provider, apiKey, model, baseUrl };
-    }
-
-    const addedCustom = settings.customProviders?.find((p) => p.id === provider);
-    if (addedCustom) {
-        const apiKey = addedCustom.apiKey.trim();
-        const baseUrl = (addedCustom.baseUrl || "https://api.openai.com/v1").replace(/\/+$/, "");
-        const model = override?.modelId || addedCustom.model || addedCustom.cachedModels?.[0] || "gpt-4o";
-        return { provider: addedCustom.id, apiKey, model, baseUrl };
-    }
-
-    // legacy custom or SiYuan AI fallback
-    let apiKey = settings.customApiKey.trim();
-    let baseUrl = (settings.customBaseUrl || "https://api.openai.com/v1").replace(/\/+$/, "");
-    let model = override?.modelId || settings.customModel || "gpt-4o";
-    if (!apiKey && settings.useSiyuanAiFallback) {
-        const syOpenAI = (window as any)?.siyuan?.config?.ai?.openAI;
-        if (syOpenAI?.apiKey) {
-            apiKey = String(syOpenAI.apiKey).trim();
-            if (syOpenAI.apiBaseURL) baseUrl = String(syOpenAI.apiBaseURL).replace(/\/+$/, "");
-            if (syOpenAI.apiModel && !override?.modelId && !settings.customModel) {
-                model = String(syOpenAI.apiModel).trim();
-            }
+        if (modelRef) {
+            const found = findProviderModelByGlobalId(providers, modelRef);
+            if (found) return toResolvedConfig(found.provider, found.model);
         }
+        return null;
+    };
+
+    // 1. Per-chat override
+    const fromOverride = tryPick(override?.provider, override?.modelId);
+    if (fromOverride) return fromOverride;
+
+    // 2. Remembered LearnHarness picker selection
+    const fromSettings = tryPick(settings.activeProvider, settings.activeModel);
+    if (fromSettings) return fromSettings;
+
+    // 3. SiYuan's built-in AI Agent / Editing default model
+    const aiConf = getSiyuanConfig()?.ai;
+    const fromSiyuanDefault =
+        findProviderModelByGlobalId(providers, aiConf?.agent?.modelId) ??
+        findProviderModelByGlobalId(providers, aiConf?.editing?.modelId);
+    if (fromSiyuanDefault && !fromSiyuanDefault.provider.unsupportedAuth) {
+        return toResolvedConfig(fromSiyuanDefault.provider, fromSiyuanDefault.model);
     }
-    return { provider: "custom", apiKey, model, baseUrl };
+
+    // 4. First usable provider & model
+    const preferred = providers.find((p) => !p.unsupportedAuth) ?? providers[0]!;
+    return toResolvedConfig(preferred, preferred.models[0]!);
 }
 
 interface WireToolCall {
@@ -271,8 +322,11 @@ interface WireMessage {
 }
 
 function supportsVision(config: ResolvedModelConfig): boolean {
-    if (config.provider === "deepseek") return false;
+    const p = `${config.provider} ${config.providerName} ${config.baseUrl}`.toLowerCase();
     const m = config.model.toLowerCase();
+    if (p.includes("deepseek") && (m.includes("deepseek-chat") || m.includes("deepseek-reasoner"))) {
+        return false;
+    }
     if (m.includes("deepseek-chat") || m.includes("deepseek-reasoner")) return false;
     return true;
 }
@@ -376,7 +430,7 @@ export function buildWireMessages(
 
             const assistantMsg: WireMessage = {
                 role: "assistant",
-                content: textParts.length > 0 ? textParts.join("\n\n") : toolCalls.length > 0 ? "" : "",
+                content: textParts.length > 0 ? textParts.join("\n\n") : "",
             };
             if (includeReasoningContent) {
                 assistantMsg.reasoning_content = thinkingParts.join("\n") || "";
@@ -405,12 +459,37 @@ export function buildWireMessages(
     return out;
 }
 
-/** Recursively strip unsupported JSON Schema keys if needed by strict OpenAI/Gemini endpoints. */
+/** Recursively strip unsupported JSON Schema keys if needed by strict endpoints. */
 function toWireParameters(schema: unknown): Record<string, unknown> {
     if (!schema || typeof schema !== "object") return { type: "object", properties: {} };
     const clone = JSON.parse(JSON.stringify(schema)) as Record<string, unknown>;
     delete clone.optional;
     return clone;
+}
+
+function parseDataUrl(dataUrl: string): { mimeType: string; data: string } | null {
+    if (!dataUrl.startsWith("data:")) return null;
+    const markerIdx = dataUrl.indexOf(";base64,");
+    if (markerIdx === -1) return null;
+    const mimeType = dataUrl.slice(5, markerIdx).split(";")[0]?.trim();
+    const data = dataUrl.slice(markerIdx + 8);
+    if (!mimeType || !data) return null;
+    return { mimeType, data };
+}
+
+function createThrottledPartialEmitter(
+    callbacks: StreamStepCallbacks | undefined,
+    intervalMs = 50,
+): (build: () => LhAssistantMessage) => void {
+    if (!callbacks?.onPartialUpdate) return () => {};
+    let lastEmit = 0;
+    return (build) => {
+        if (callbacks.signal?.aborted) return;
+        const now = performance.now();
+        if (now - lastEmit < intervalMs) return;
+        lastEmit = now;
+        callbacks.onPartialUpdate?.(build());
+    };
 }
 
 export interface StreamStepCallbacks {
@@ -420,7 +499,7 @@ export interface StreamStepCallbacks {
 
 /**
  * Stream a single model step (text + optional thinking + optional tool calls)
- * from DeepSeek, Gemini, or Custom OpenAI-compatible API.
+ * using the active SiYuan AI provider and its configured protocol.
  */
 export async function streamModelStep(opts: {
     config: ResolvedModelConfig;
@@ -429,17 +508,152 @@ export async function streamModelStep(opts: {
     tools: Record<string, AgentToolDefinition>;
     callbacks?: StreamStepCallbacks;
 }): Promise<LhAssistantMessage> {
-    const { config, systemPrompt, messages, tools, callbacks } = opts;
+    const { config, callbacks } = opts;
     if (callbacks?.signal?.aborted) {
         throw new DOMException("Aborted", "AbortError");
     }
-    if (!config.apiKey) {
+    if (!config.baseUrl || !config.model) {
         throw new Error(
-            `Missing API key for provider "${config.provider}". Open LearnHarness Settings (gear icon) to configure your DeepSeek or Gemini API key.`,
+            "No AI provider/model configured. Open SiYuan Settings → AI to add and enable a provider and model.",
+        );
+    }
+    if (config.unsupportedAuth) {
+        throw new Error(
+            `Provider "${config.providerName}" uses SiYuan account authentication, which is not accessible to frontend plugins. Please select an API-key provider in SiYuan Settings → AI.`,
+        );
+    }
+    if (!config.apiKey && !isLocalEndpoint(config.baseUrl)) {
+        throw new Error(
+            `Missing API key for SiYuan AI provider "${config.providerName}". Open SiYuan Settings → AI to configure it.`,
         );
     }
 
-    const isReasoner = config.model.includes("reasoner");
+    switch (config.protocol) {
+        case "anthropic-messages":
+            return streamAnthropicMessages(opts);
+        case "openai-responses":
+            return streamOpenAIResponses(opts);
+        case "gemini-interactions":
+            return streamGeminiInteractions(opts);
+        case "openai":
+        default:
+            return streamOpenAIChatCompletions(opts);
+    }
+}
+
+async function readSseStream(
+    response: Response,
+    signal: AbortSignal | undefined,
+    onEvent: (eventType: string, dataStr: string) => void,
+): Promise<void> {
+    const reader = response.body?.getReader();
+    if (!reader) {
+        throw new Error("Response body is not readable.");
+    }
+
+    const onAbort = () => {
+        void reader.cancel().catch(() => {});
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+
+    const decoder = new TextDecoder("utf-8");
+    let buffer = "";
+    let currentEvent = "";
+
+    try {
+        while (true) {
+            if (signal?.aborted) {
+                throw new DOMException("Aborted", "AbortError");
+            }
+            const { done, value } = await reader.read();
+            if (signal?.aborted) {
+                throw new DOMException("Aborted", "AbortError");
+            }
+            if (done) break;
+            buffer += decoder.decode(value, { stream: true });
+
+            const lines = buffer.split(/\r?\n/);
+            buffer = lines.pop() ?? "";
+
+            for (const rawLine of lines) {
+                const line = rawLine.trim();
+                if (!line) {
+                    currentEvent = "";
+                    continue;
+                }
+                if (line.startsWith("event:")) {
+                    currentEvent = line.slice(6).trim();
+                    continue;
+                }
+                if (!line.startsWith("data:")) continue;
+                const dataStr = line.slice(5).trim();
+                if (!dataStr || dataStr === "[DONE]") continue;
+                onEvent(currentEvent, dataStr);
+            }
+        }
+    } finally {
+        signal?.removeEventListener("abort", onAbort);
+    }
+
+    if (signal?.aborted) {
+        throw new DOMException("Aborted", "AbortError");
+    }
+}
+
+function buildAssistantSnapshot(
+    messageId: string,
+    config: ResolvedModelConfig,
+    thinkingAcc: string,
+    textAcc: string,
+    toolCalls: Array<{ id: string; name: string; argsText: string }>,
+    stopReason?: LhAssistantMessage["stopReason"],
+): LhAssistantMessage {
+    const content: AssistantContentBlock[] = [];
+    if (thinkingAcc.trim().length > 0) {
+        content.push({ type: "thinking", thinking: thinkingAcc });
+    }
+    if (textAcc.length > 0) {
+        content.push({ type: "text", text: textAcc });
+    }
+    for (const tc of toolCalls) {
+        if (!tc.name) continue;
+        let parsedArgs: Record<string, unknown> = {};
+        if (tc.argsText.trim()) {
+            try {
+                parsedArgs = JSON.parse(tc.argsText);
+            } catch {
+                // Partial JSON while streaming
+            }
+        }
+        content.push({
+            type: "toolCall",
+            id: tc.id || `call_${randomHex(6)}`,
+            name: tc.name,
+            arguments: parsedArgs,
+        });
+    }
+    return {
+        id: messageId,
+        role: "assistant",
+        content,
+        stopReason,
+        model: config.model,
+        provider: config.provider,
+        timestamp: Date.now(),
+    };
+}
+
+/** 1. OpenAI Chat Completions protocol (`protocol: "openai"` or omitted) */
+async function streamOpenAIChatCompletions(opts: {
+    config: ResolvedModelConfig;
+    systemPrompt: string;
+    messages: readonly LhMessage[];
+    tools: Record<string, AgentToolDefinition>;
+    callbacks?: StreamStepCallbacks;
+}): Promise<LhAssistantMessage> {
+    const { config, systemPrompt, messages, tools, callbacks } = opts;
+
+    const isReasoner = config.model.toLowerCase().includes("reasoner");
     const wireMessages = buildWireMessages(systemPrompt, messages, isReasoner, supportsVision(config));
 
     const toolList = Object.values(tools).map((t) => ({
@@ -464,12 +678,17 @@ export async function streamModelStep(opts: {
         body.tools = toolList;
     }
 
+    const headers: Record<string, string> = {
+        "Content-Type": "application/json",
+        ...(config.headers ?? {}),
+    };
+    if (config.apiKey && !headers.Authorization && !headers.authorization) {
+        headers.Authorization = `Bearer ${config.apiKey}`;
+    }
+
     const response = await fetch(endpoint, {
         method: "POST",
-        headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${config.apiKey}`,
-        },
+        headers,
         body: JSON.stringify(body),
         signal: callbacks?.signal,
     });
@@ -482,131 +701,701 @@ export async function streamModelStep(opts: {
     const messageId = newMessageId();
     let textAcc = "";
     let thinkingAcc = "";
-    const toolCallAccumulators = new Map<
-        number,
-        { id: string; name: string; argsText: string }
-    >();
+    const toolCallAccumulators = new Map<number, { id: string; name: string; argsText: string }>();
+    const emitPartial = createThrottledPartialEmitter(callbacks);
 
-    const buildCurrentMessage = (stopReason?: LhAssistantMessage["stopReason"]): LhAssistantMessage => {
-        const content: AssistantContentBlock[] = [];
-        if (thinkingAcc.trim().length > 0) {
-            content.push({ type: "thinking", thinking: thinkingAcc });
+    await readSseStream(response, callbacks?.signal, (_event, dataStr) => {
+        let chunk: any;
+        try {
+            chunk = JSON.parse(dataStr);
+        } catch {
+            return;
         }
-        if (textAcc.length > 0) {
-            content.push({ type: "text", text: textAcc });
+        const delta = chunk?.choices?.[0]?.delta;
+        if (!delta) return;
+
+        if (typeof delta.reasoning_content === "string") {
+            thinkingAcc += delta.reasoning_content;
         }
-        for (const tc of toolCallAccumulators.values()) {
-            if (!tc.name) continue;
-            let parsedArgs: Record<string, unknown> = {};
-            if (tc.argsText.trim()) {
-                try {
-                    parsedArgs = JSON.parse(tc.argsText);
-                } catch {
-                    // Partial JSON while streaming
+        if (typeof delta.content === "string") {
+            textAcc += delta.content;
+        }
+        if (Array.isArray(delta.tool_calls)) {
+            for (const tcDelta of delta.tool_calls) {
+                const idx = typeof tcDelta.index === "number" ? tcDelta.index : 0;
+                let entry = toolCallAccumulators.get(idx);
+                if (!entry) {
+                    entry = {
+                        id: tcDelta.id || `call_${randomHex(6)}`,
+                        name: tcDelta.function?.name || "",
+                        argsText: "",
+                    };
+                    toolCallAccumulators.set(idx, entry);
+                } else {
+                    if (tcDelta.id) entry.id = tcDelta.id;
+                    if (tcDelta.function?.name) entry.name += tcDelta.function.name;
+                }
+                if (typeof tcDelta.function?.arguments === "string") {
+                    entry.argsText += tcDelta.function.arguments;
                 }
             }
-            content.push({
-                type: "toolCall",
-                id: tc.id || `call_${randomHex(6)}`,
-                name: tc.name,
-                arguments: parsedArgs,
+        }
+
+        emitPartial(() =>
+            buildAssistantSnapshot(
+                messageId,
+                config,
+                thinkingAcc,
+                textAcc,
+                Array.from(toolCallAccumulators.values()),
+            ),
+        );
+    });
+
+    const allTools = Array.from(toolCallAccumulators.values());
+    const hasToolCalls = allTools.some((tc) => Boolean(tc.name));
+    return buildAssistantSnapshot(messageId, config, thinkingAcc, textAcc, allTools, hasToolCalls ? "toolUse" : "stop");
+}
+
+/** 2. OpenAI Responses API protocol (`protocol: "openai-responses"`) */
+async function streamOpenAIResponses(opts: {
+    config: ResolvedModelConfig;
+    systemPrompt: string;
+    messages: readonly LhMessage[];
+    tools: Record<string, AgentToolDefinition>;
+    callbacks?: StreamStepCallbacks;
+}): Promise<LhAssistantMessage> {
+    const { config, systemPrompt, messages, tools, callbacks } = opts;
+    const includeImages = supportsVision(config);
+
+    const input: Array<Record<string, unknown>> = [];
+    for (let i = 0; i < messages.length; i++) {
+        const m = messages[i]!;
+        if (m.role === "custom") {
+            if (m.customType === "plan-block" || m.customType === "problem-dismissed") continue;
+            if (m.content.trim().length > 0) {
+                const imgs =
+                    m.customType === "siyuan-note-context"
+                        ? ((m.details as any)?.images as Array<{ path: string; dataUrl: string }> | undefined)
+                        : undefined;
+                input.push({ role: "user", content: toResponsesUserContent(m.content, imgs, includeImages) });
+            }
+            continue;
+        }
+        if (m.role === "user") {
+            input.push({ role: "user", content: toResponsesUserContent(m.content, m.images, includeImages, m.files) });
+            continue;
+        }
+        if (m.role === "toolResult") {
+            const text = m.content.map((c) => c.text).join("\n");
+            input.push({
+                type: "function_call_output",
+                call_id: m.toolCallId,
+                output: text || "{}",
             });
+            continue;
         }
-        return {
-            id: messageId,
-            role: "assistant",
-            content,
-            stopReason,
-            model: config.model,
-            provider: config.provider,
-            timestamp: Date.now(),
-        };
-    };
-
-    const reader = response.body?.getReader();
-    if (!reader) {
-        throw new Error("Response body is not readable.");
-    }
-
-    const onAbort = () => {
-        void reader.cancel().catch(() => {});
-    };
-    callbacks?.signal?.addEventListener("abort", onAbort, { once: true });
-
-    const decoder = new TextDecoder("utf-8");
-    let buffer = "";
-
-    try {
-        while (true) {
-            if (callbacks?.signal?.aborted) {
-                throw new DOMException("Aborted", "AbortError");
+        if (m.role === "assistant") {
+            if (m.stopReason === "error" || m.stopReason === "aborted") continue;
+            const textParts: string[] = [];
+            const toolCalls: Array<{ id: string; name: string; arguments: unknown }> = [];
+            for (const block of m.content) {
+                if (block.type === "text" && block.text) textParts.push(block.text);
+                else if (block.type === "toolCall") {
+                    toolCalls.push({ id: block.id, name: block.name, arguments: block.arguments ?? {} });
+                }
             }
-            const { done, value } = await reader.read();
-            if (callbacks?.signal?.aborted) {
-                throw new DOMException("Aborted", "AbortError");
+            if (textParts.length > 0) {
+                input.push({ role: "assistant", content: textParts.join("\n\n") });
             }
-            if (done) break;
-            buffer += decoder.decode(value, { stream: true });
-
-            const lines = buffer.split(/\r?\n/);
-            buffer = lines.pop() ?? "";
-
-            for (const rawLine of lines) {
-                const line = rawLine.trim();
-                if (!line || !line.startsWith("data:")) continue;
-                const dataStr = line.slice(5).trim();
-                if (dataStr === "[DONE]") continue;
-
-                let chunk: any;
-                try {
-                    chunk = JSON.parse(dataStr);
-                } catch {
-                    continue;
-                }
-
-                const delta = chunk?.choices?.[0]?.delta;
-                if (!delta) continue;
-
-                if (typeof delta.reasoning_content === "string") {
-                    thinkingAcc += delta.reasoning_content;
-                }
-                if (typeof delta.content === "string") {
-                    textAcc += delta.content;
-                }
-                if (Array.isArray(delta.tool_calls)) {
-                    for (const tcDelta of delta.tool_calls) {
-                        const idx = typeof tcDelta.index === "number" ? tcDelta.index : 0;
-                        let entry = toolCallAccumulators.get(idx);
-                        if (!entry) {
-                            entry = {
-                                id: tcDelta.id || `call_${randomHex(6)}`,
-                                name: tcDelta.function?.name || "",
-                                argsText: "",
-                            };
-                            toolCallAccumulators.set(idx, entry);
-                        } else {
-                            if (tcDelta.id) entry.id = tcDelta.id;
-                            if (tcDelta.function?.name) entry.name += tcDelta.function.name;
-                        }
-                        if (typeof tcDelta.function?.arguments === "string") {
-                            entry.argsText += tcDelta.function.arguments;
-                        }
+            for (const tc of toolCalls) {
+                input.push({
+                    type: "function_call",
+                    call_id: tc.id,
+                    name: tc.name,
+                    arguments: JSON.stringify(tc.arguments),
+                });
+            }
+            if (toolCalls.length > 0) {
+                const answered = resultIdsFrom(messages.slice(i + 1));
+                for (const tc of toolCalls) {
+                    if (!answered.has(tc.id)) {
+                        input.push({
+                            type: "function_call_output",
+                            call_id: tc.id,
+                            output: INTERRUPTED_TEXT,
+                        });
                     }
                 }
+            }
+        }
+    }
 
-                if (!callbacks?.signal?.aborted) {
-                    callbacks?.onPartialUpdate?.(buildCurrentMessage());
+    const toolList = Object.values(tools).map((t) => ({
+        type: "function" as const,
+        name: t.name,
+        description: t.description,
+        parameters: toWireParameters(t.parameters),
+    }));
+
+    const endpoint = config.baseUrl.endsWith("/responses")
+        ? config.baseUrl
+        : `${config.baseUrl}/responses`;
+
+    const body: Record<string, unknown> = {
+        model: config.model,
+        instructions: systemPrompt,
+        input,
+        stream: true,
+        store: false,
+    };
+    if (toolList.length > 0) {
+        body.tools = toolList;
+    }
+
+    const headers: Record<string, string> = {
+        "Content-Type": "application/json",
+        ...(config.headers ?? {}),
+    };
+    if (config.apiKey && !headers.Authorization && !headers.authorization) {
+        headers.Authorization = `Bearer ${config.apiKey}`;
+    }
+
+    const response = await fetch(endpoint, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(body),
+        signal: callbacks?.signal,
+    });
+
+    if (!response.ok) {
+        const errText = await response.text().catch(() => "");
+        throw new Error(`LLM API Error (${response.status} ${response.statusText}): ${errText.slice(0, 400)}`);
+    }
+
+    const messageId = newMessageId();
+    let textAcc = "";
+    let thinkingAcc = "";
+    const toolCallMap = new Map<string, { id: string; name: string; argsText: string }>();
+    const emitPartial = createThrottledPartialEmitter(callbacks);
+
+    await readSseStream(response, callbacks?.signal, (eventType, dataStr) => {
+        let evt: any;
+        try {
+            evt = JSON.parse(dataStr);
+        } catch {
+            return;
+        }
+        const type = String(evt?.type || eventType || "");
+        if (type === "response.output_text.delta" && typeof evt.delta === "string") {
+            textAcc += evt.delta;
+        } else if (
+            (type === "response.reasoning_summary_text.delta" || type === "response.reasoning_text.delta") &&
+            typeof evt.delta === "string"
+        ) {
+            thinkingAcc += evt.delta;
+        } else if (type === "response.output_item.added" && evt.item?.type === "function_call") {
+            const key = String(evt.item.id || evt.item.call_id || evt.output_index || toolCallMap.size);
+            toolCallMap.set(key, {
+                id: String(evt.item.call_id || evt.item.id || `call_${randomHex(6)}`),
+                name: String(evt.item.name || ""),
+                argsText: typeof evt.item.arguments === "string" ? evt.item.arguments : "",
+            });
+        } else if (type === "response.function_call_arguments.delta" && typeof evt.delta === "string") {
+            const key = String(evt.item_id || evt.output_index || "");
+            let entry = toolCallMap.get(key);
+            if (!entry) {
+                entry = { id: key || `call_${randomHex(6)}`, name: "", argsText: "" };
+                toolCallMap.set(key, entry);
+            }
+            entry.argsText += evt.delta;
+        } else if (type === "response.output_item.done" && evt.item?.type === "function_call") {
+            const key = String(evt.item.id || evt.item.call_id || evt.output_index || "");
+            const existing = toolCallMap.get(key);
+            toolCallMap.set(key, {
+                id: String(evt.item.call_id || existing?.id || `call_${randomHex(6)}`),
+                name: String(evt.item.name || existing?.name || ""),
+                argsText: typeof evt.item.arguments === "string" ? evt.item.arguments : existing?.argsText || "",
+            });
+        } else {
+            return;
+        }
+
+        emitPartial(() =>
+            buildAssistantSnapshot(messageId, config, thinkingAcc, textAcc, Array.from(toolCallMap.values())),
+        );
+    });
+
+    const allTools = Array.from(toolCallMap.values());
+    const hasToolCalls = allTools.some((tc) => Boolean(tc.name));
+    return buildAssistantSnapshot(messageId, config, thinkingAcc, textAcc, allTools, hasToolCalls ? "toolUse" : "stop");
+}
+
+function toResponsesUserContent(
+    text: string,
+    images: ReadonlyArray<{ path: string; dataUrl: string }> | undefined,
+    includeImages: boolean,
+    files?: ReadonlyArray<UploadedFileAttachment>,
+): string | Array<Record<string, unknown>> {
+    const hasImages = includeImages && images && images.length > 0;
+    const hasFiles = files && files.length > 0;
+    if (!hasImages && !hasFiles) return text;
+
+    const parts: Array<Record<string, unknown>> = [];
+    if (text) parts.push({ type: "input_text", text });
+    if (hasFiles) {
+        for (const f of files) {
+            if (f.textContent !== undefined) {
+                parts.push({ type: "input_text", text: `[Attached file: ${f.name}]\n\`\`\`\n${f.textContent}\n\`\`\`` });
+            } else if (f.dataUrl && includeImages && (f.mimeType === "application/pdf" || f.name.toLowerCase().endsWith(".pdf"))) {
+                parts.push({ type: "input_text", text: `[Attached PDF: ${f.name}]` });
+                parts.push({ type: "input_file", filename: f.name, file_data: f.dataUrl });
+            } else {
+                parts.push({
+                    type: "input_text",
+                    text: `[Attached file: ${f.name} (${f.mimeType || "binary"}, ${Math.round(f.size / 1024)} KB)]`,
+                });
+            }
+        }
+    }
+    if (hasImages) {
+        for (const img of images) {
+            parts.push({ type: "input_text", text: `[Attached image: ${img.path}]` });
+            parts.push({ type: "input_image", image_url: img.dataUrl });
+        }
+    }
+    return parts.length > 0 ? parts : text;
+}
+
+/** 3. Anthropic Messages API protocol (`protocol: "anthropic-messages"`) */
+async function streamAnthropicMessages(opts: {
+    config: ResolvedModelConfig;
+    systemPrompt: string;
+    messages: readonly LhMessage[];
+    tools: Record<string, AgentToolDefinition>;
+    callbacks?: StreamStepCallbacks;
+}): Promise<LhAssistantMessage> {
+    const { config, systemPrompt, messages, tools, callbacks } = opts;
+    const includeImages = supportsVision(config);
+
+    const anthropicMessages: Array<{ role: "user" | "assistant"; content: Array<Record<string, unknown>> }> = [];
+    const pushMsg = (role: "user" | "assistant", blocks: Array<Record<string, unknown>>) => {
+        if (blocks.length === 0) return;
+        const prev = anthropicMessages[anthropicMessages.length - 1];
+        if (prev && prev.role === role) {
+            prev.content.push(...blocks);
+        } else {
+            anthropicMessages.push({ role, content: blocks });
+        }
+    };
+
+    const toUserBlocks = (
+        text: string,
+        images?: ReadonlyArray<{ path: string; dataUrl: string }>,
+        files?: ReadonlyArray<UploadedFileAttachment>,
+    ): Array<Record<string, unknown>> => {
+        const blocks: Array<Record<string, unknown>> = [];
+        if (text) blocks.push({ type: "text", text });
+        if (files) {
+            for (const f of files) {
+                if (f.textContent !== undefined) {
+                    blocks.push({ type: "text", text: `[Attached file: ${f.name}]\n\`\`\`\n${f.textContent}\n\`\`\`` });
+                } else if (f.dataUrl && includeImages && (f.mimeType === "application/pdf" || f.name.toLowerCase().endsWith(".pdf"))) {
+                    const parsed = parseDataUrl(f.dataUrl);
+                    if (parsed) {
+                        blocks.push({
+                            type: "document",
+                            source: { type: "base64", media_type: parsed.mimeType, data: parsed.data },
+                        });
+                    }
+                } else {
+                    blocks.push({
+                        type: "text",
+                        text: `[Attached file: ${f.name} (${f.mimeType || "binary"}, ${Math.round(f.size / 1024)} KB)]`,
+                    });
                 }
             }
         }
-    } finally {
-        callbacks?.signal?.removeEventListener("abort", onAbort);
+        if (includeImages && images) {
+            for (const img of images) {
+                const parsed = parseDataUrl(img.dataUrl);
+                if (parsed) {
+                    blocks.push({ type: "text", text: `[Attached image: ${img.path}]` });
+                    blocks.push({
+                        type: "image",
+                        source: { type: "base64", media_type: parsed.mimeType, data: parsed.data },
+                    });
+                }
+            }
+        }
+        return blocks;
+    };
+
+    for (let i = 0; i < messages.length; i++) {
+        const m = messages[i]!;
+        if (m.role === "custom") {
+            if (m.customType === "plan-block" || m.customType === "problem-dismissed") continue;
+            if (m.content.trim().length > 0) {
+                const imgs =
+                    m.customType === "siyuan-note-context"
+                        ? ((m.details as any)?.images as Array<{ path: string; dataUrl: string }> | undefined)
+                        : undefined;
+                pushMsg("user", toUserBlocks(m.content, imgs));
+            }
+            continue;
+        }
+        if (m.role === "user") {
+            pushMsg("user", toUserBlocks(m.content, m.images, m.files));
+            continue;
+        }
+        if (m.role === "toolResult") {
+            const text = m.content.map((c) => c.text).join("\n");
+            pushMsg("user", [
+                {
+                    type: "tool_result",
+                    tool_use_id: m.toolCallId,
+                    content: text || "{}",
+                },
+            ]);
+            continue;
+        }
+        if (m.role === "assistant") {
+            if (m.stopReason === "error" || m.stopReason === "aborted") continue;
+            const blocks: Array<Record<string, unknown>> = [];
+            const toolCallIds: string[] = [];
+            for (const block of m.content) {
+                if (block.type === "text" && block.text) {
+                    blocks.push({ type: "text", text: block.text });
+                } else if (block.type === "toolCall") {
+                    toolCallIds.push(block.id);
+                    blocks.push({
+                        type: "tool_use",
+                        id: block.id,
+                        name: block.name,
+                        input: block.arguments ?? {},
+                    });
+                }
+            }
+            pushMsg("assistant", blocks);
+
+            if (toolCallIds.length > 0) {
+                const answered = resultIdsFrom(messages.slice(i + 1));
+                for (const id of toolCallIds) {
+                    if (!answered.has(id)) {
+                        pushMsg("user", [
+                            {
+                                type: "tool_result",
+                                tool_use_id: id,
+                                content: INTERRUPTED_TEXT,
+                            },
+                        ]);
+                    }
+                }
+            }
+        }
     }
 
-    if (callbacks?.signal?.aborted) {
-        throw new DOMException("Aborted", "AbortError");
+    const toolList = Object.values(tools).map((t) => ({
+        name: t.name,
+        description: t.description,
+        input_schema: toWireParameters(t.parameters),
+    }));
+
+    const base = config.baseUrl.replace(/\/+$/, "");
+    const endpoint = base.endsWith("/messages")
+        ? base
+        : base.endsWith("/v1")
+          ? `${base}/messages`
+          : `${base}/v1/messages`;
+
+    const body: Record<string, unknown> = {
+        model: config.model,
+        max_tokens: 8192,
+        system: systemPrompt,
+        messages: anthropicMessages,
+        stream: true,
+    };
+    if (toolList.length > 0) {
+        body.tools = toolList;
     }
 
-    const hasToolCalls = Array.from(toolCallAccumulators.values()).some((tc) => Boolean(tc.name));
-    return buildCurrentMessage(hasToolCalls ? "toolUse" : "stop");
+    const headers: Record<string, string> = {
+        "Content-Type": "application/json",
+        "anthropic-version": "2023-06-01",
+        "anthropic-dangerous-direct-browser-access": "true",
+        ...(config.headers ?? {}),
+    };
+    if (config.apiKey && !headers["x-api-key"] && !headers["X-Api-Key"]) {
+        headers["x-api-key"] = config.apiKey;
+    }
+
+    const response = await fetch(endpoint, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(body),
+        signal: callbacks?.signal,
+    });
+
+    if (!response.ok) {
+        const errText = await response.text().catch(() => "");
+        throw new Error(`Anthropic API Error (${response.status} ${response.statusText}): ${errText.slice(0, 400)}`);
+    }
+
+    const messageId = newMessageId();
+    let textAcc = "";
+    let thinkingAcc = "";
+    const toolCallMap = new Map<number, { id: string; name: string; argsText: string }>();
+    const emitPartial = createThrottledPartialEmitter(callbacks);
+
+    await readSseStream(response, callbacks?.signal, (_event, dataStr) => {
+        let evt: any;
+        try {
+            evt = JSON.parse(dataStr);
+        } catch {
+            return;
+        }
+        if (evt?.type === "content_block_start" && evt.content_block?.type === "tool_use") {
+            const idx = typeof evt.index === "number" ? evt.index : toolCallMap.size;
+            toolCallMap.set(idx, {
+                id: String(evt.content_block.id || `call_${randomHex(6)}`),
+                name: String(evt.content_block.name || ""),
+                argsText: "",
+            });
+        } else if (evt?.type === "content_block_delta" && evt.delta) {
+            if (evt.delta.type === "text_delta" && typeof evt.delta.text === "string") {
+                textAcc += evt.delta.text;
+            } else if (evt.delta.type === "thinking_delta" && typeof evt.delta.thinking === "string") {
+                thinkingAcc += evt.delta.thinking;
+            } else if (evt.delta.type === "input_json_delta" && typeof evt.delta.partial_json === "string") {
+                const idx = typeof evt.index === "number" ? evt.index : 0;
+                const entry = toolCallMap.get(idx);
+                if (entry) entry.argsText += evt.delta.partial_json;
+            }
+        } else {
+            return;
+        }
+
+        emitPartial(() =>
+            buildAssistantSnapshot(messageId, config, thinkingAcc, textAcc, Array.from(toolCallMap.values())),
+        );
+    });
+
+    const allTools = Array.from(toolCallMap.values());
+    const hasToolCalls = allTools.some((tc) => Boolean(tc.name));
+    return buildAssistantSnapshot(messageId, config, thinkingAcc, textAcc, allTools, hasToolCalls ? "toolUse" : "stop");
+}
+
+/** 4. Google Gemini Interactions API protocol (`protocol: "gemini-interactions"`) */
+async function streamGeminiInteractions(opts: {
+    config: ResolvedModelConfig;
+    systemPrompt: string;
+    messages: readonly LhMessage[];
+    tools: Record<string, AgentToolDefinition>;
+    callbacks?: StreamStepCallbacks;
+}): Promise<LhAssistantMessage> {
+    const { config, systemPrompt, messages, tools, callbacks } = opts;
+    const includeImages = supportsVision(config);
+
+    const turns: Array<{ role: "user" | "model"; content: Array<Record<string, unknown>> }> = [];
+    const pushTurn = (role: "user" | "model", parts: Array<Record<string, unknown>>) => {
+        if (parts.length === 0) return;
+        const prev = turns[turns.length - 1];
+        if (prev && prev.role === role) {
+            prev.content.push(...parts);
+        } else {
+            turns.push({ role, content: parts });
+        }
+    };
+
+    const toUserParts = (
+        text: string,
+        images?: ReadonlyArray<{ path: string; dataUrl: string }>,
+        files?: ReadonlyArray<UploadedFileAttachment>,
+    ): Array<Record<string, unknown>> => {
+        const parts: Array<Record<string, unknown>> = [];
+        if (text) parts.push({ type: "text", text });
+        if (files) {
+            for (const f of files) {
+                if (f.textContent !== undefined) {
+                    parts.push({ type: "text", text: `[Attached file: ${f.name}]\n\`\`\`\n${f.textContent}\n\`\`\`` });
+                } else if (f.dataUrl && includeImages && (f.mimeType === "application/pdf" || f.name.toLowerCase().endsWith(".pdf"))) {
+                    const parsed = parseDataUrl(f.dataUrl);
+                    if (parsed) {
+                        parts.push({ type: "document", mime_type: parsed.mimeType, data: parsed.data });
+                    }
+                } else {
+                    parts.push({
+                        type: "text",
+                        text: `[Attached file: ${f.name} (${f.mimeType || "binary"}, ${Math.round(f.size / 1024)} KB)]`,
+                    });
+                }
+            }
+        }
+        if (includeImages && images) {
+            for (const img of images) {
+                const parsed = parseDataUrl(img.dataUrl);
+                if (parsed) {
+                    parts.push({ type: "text", text: `[Attached image: ${img.path}]` });
+                    parts.push({ type: "image", mime_type: parsed.mimeType, data: parsed.data });
+                }
+            }
+        }
+        return parts;
+    };
+
+    for (let i = 0; i < messages.length; i++) {
+        const m = messages[i]!;
+        if (m.role === "custom") {
+            if (m.customType === "plan-block" || m.customType === "problem-dismissed") continue;
+            if (m.content.trim().length > 0) {
+                const imgs =
+                    m.customType === "siyuan-note-context"
+                        ? ((m.details as any)?.images as Array<{ path: string; dataUrl: string }> | undefined)
+                        : undefined;
+                pushTurn("user", toUserParts(m.content, imgs));
+            }
+            continue;
+        }
+        if (m.role === "user") {
+            pushTurn("user", toUserParts(m.content, m.images, m.files));
+            continue;
+        }
+        if (m.role === "toolResult") {
+            const text = m.content.map((c) => c.text).join("\n");
+            pushTurn("user", [
+                {
+                    type: "function_result",
+                    call_id: m.toolCallId,
+                    name: m.toolName,
+                    result: text || "{}",
+                },
+            ]);
+            continue;
+        }
+        if (m.role === "assistant") {
+            if (m.stopReason === "error" || m.stopReason === "aborted") continue;
+            const parts: Array<Record<string, unknown>> = [];
+            const toolCalls: Array<{ id: string; name: string }> = [];
+            for (const block of m.content) {
+                if (block.type === "text" && block.text) {
+                    parts.push({ type: "text", text: block.text });
+                } else if (block.type === "toolCall") {
+                    toolCalls.push({ id: block.id, name: block.name });
+                    parts.push({
+                        type: "function_call",
+                        id: block.id,
+                        name: block.name,
+                        arguments: block.arguments ?? {},
+                    });
+                }
+            }
+            pushTurn("model", parts);
+            if (toolCalls.length > 0) {
+                const answered = resultIdsFrom(messages.slice(i + 1));
+                for (const tc of toolCalls) {
+                    if (!answered.has(tc.id)) {
+                        pushTurn("user", [
+                            {
+                                type: "function_result",
+                                call_id: tc.id,
+                                name: tc.name,
+                                result: INTERRUPTED_TEXT,
+                            },
+                        ]);
+                    }
+                }
+            }
+        }
+    }
+
+    const toolList = Object.values(tools).map((t) => ({
+        type: "function" as const,
+        name: t.name,
+        description: t.description,
+        parameters: toWireParameters(t.parameters),
+    }));
+
+    const base = config.baseUrl.replace(/\/+$/, "");
+    const endpoint = base.endsWith("/interactions") ? `${base}?alt=sse` : `${base}/interactions?alt=sse`;
+
+    const body: Record<string, unknown> = {
+        model: config.model,
+        system_instruction: systemPrompt,
+        input: turns,
+        store: false,
+        stream: true,
+    };
+    if (toolList.length > 0) {
+        body.tools = toolList;
+    }
+
+    const headers: Record<string, string> = {
+        "Content-Type": "application/json",
+        ...(config.headers ?? {}),
+    };
+    if (config.apiKey && !headers["x-goog-api-key"]) {
+        headers["x-goog-api-key"] = config.apiKey;
+    }
+
+    const response = await fetch(endpoint, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(body),
+        signal: callbacks?.signal,
+    });
+
+    if (!response.ok) {
+        const errText = await response.text().catch(() => "");
+        throw new Error(`Gemini API Error (${response.status} ${response.statusText}): ${errText.slice(0, 400)}`);
+    }
+
+    const messageId = newMessageId();
+    let textAcc = "";
+    let thinkingAcc = "";
+    const toolCalls: Array<{ id: string; name: string; argsText: string }> = [];
+    const emitPartial = createThrottledPartialEmitter(callbacks);
+
+    await readSseStream(response, callbacks?.signal, (_event, dataStr) => {
+        let evt: any;
+        try {
+            evt = JSON.parse(dataStr);
+        } catch {
+            return;
+        }
+        const eventType = String(evt?.event_type || evt?.type || "");
+        const delta = evt?.delta;
+        if (eventType === "content.delta" && delta) {
+            if (delta.type === "text" && typeof delta.text === "string") {
+                textAcc += delta.text;
+            } else if (delta.type === "thought" && typeof delta.thought === "string") {
+                thinkingAcc += delta.thought;
+            } else if (delta.type === "function_call" && delta.name) {
+                toolCalls.push({
+                    id: String(delta.id || `call_${randomHex(6)}`),
+                    name: String(delta.name),
+                    argsText: JSON.stringify(delta.arguments ?? {}),
+                });
+            }
+        } else if (eventType === "interaction.complete" && Array.isArray(evt?.interaction?.outputs)) {
+            for (const out of evt.interaction.outputs) {
+                if (out?.type === "function_call" && out.name) {
+                    const id = String(out.id || `call_${randomHex(6)}`);
+                    if (!toolCalls.some((t) => t.id === id)) {
+                        toolCalls.push({
+                            id,
+                            name: String(out.name),
+                            argsText: JSON.stringify(out.arguments ?? {}),
+                        });
+                    }
+                }
+            }
+        } else {
+            return;
+        }
+
+        emitPartial(() => buildAssistantSnapshot(messageId, config, thinkingAcc, textAcc, toolCalls));
+    });
+
+    const hasToolCalls = toolCalls.some((tc) => Boolean(tc.name));
+    return buildAssistantSnapshot(messageId, config, thinkingAcc, textAcc, toolCalls, hasToolCalls ? "toolUse" : "stop");
 }

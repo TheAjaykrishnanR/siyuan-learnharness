@@ -34,7 +34,7 @@ import {
     DEFAULT_CONFIDENCE_INDEX,
     type QuestionAnswerData,
 } from "./core/question-core";
-import type { ProviderId } from "./core/ports";
+import { getSiyuanAiProviders, resolveModelConfig } from "./agent/llm-client";
 import {
     extractAssetImagePaths,
     getBlockById,
@@ -45,7 +45,7 @@ import type { SiYuanHarnessStores } from "./store/siyuan-store";
 import { KnowledgeGraphView } from "./ui/graph-view";
 import { localStt } from "./ui/local-stt";
 import { escapeHtml, renderInlineMarkdown, renderMarkdown } from "./ui/markdown";
-import { SiYuanBlockInput, type ModelPickerGroup } from "./ui/siyuan-block-input";
+import { SiYuanBlockInput, SiYuanMiniEditor, type ModelPickerGroup } from "./ui/siyuan-block-input";
 
 const ICON = {
     help: `<svg class="lh-svg-icon" viewBox="0 0 24 24" width="13" height="13"><circle cx="12" cy="12" r="9"/><path d="M9.5 9.5a2.5 2.5 0 0 1 5 .8c0 1.7-2.5 2-2.5 3.7"/><circle cx="12" cy="17.2" r="0.7" fill="currentColor"/></svg>`,
@@ -73,6 +73,7 @@ const ICON = {
 export interface SidebarCallbacks {
     app: App;
     onOpenSettings: () => void;
+    onOpenSiyuanAiSettings?: () => void;
     onOpenSiyuanDoc: (docId: string) => void;
     onPreviewSiyuanBlock?: (blockId: string, targetEl: HTMLElement) => void;
 }
@@ -126,11 +127,14 @@ export class SidebarView {
     private blockInputContainerEl!: HTMLElement;
 
     private blockInput!: SiYuanBlockInput;
+    private questionMiniEditors: SiYuanMiniEditor[] = [];
     private graphView: KnowledgeGraphView | null = null;
 
     private unsubStore: (() => void) | null = null;
     private unsubRunner: (() => void) | null = null;
     private unsubSideNote: (() => void) | null = null;
+    private lastRunnerBusy = false;
+    private streamRenderRaf: number | null = null;
 
     constructor(
         rootElement: HTMLElement,
@@ -166,13 +170,29 @@ export class SidebarView {
         });
 
         this.unsubRunner = this.runner.subscribe((changedChatId) => {
-            this.renderHeaderSelect();
-            if (changedChatId === this.activeChatId && this.viewMode === "chat") {
-                this.renderPlanStrip();
-                this.renderTranscript();
+            if (changedChatId !== this.activeChatId || this.viewMode !== "chat") return;
+            const st = this.runner.getState(changedChatId);
+            const busyChanged = st.busy !== this.lastRunnerBusy;
+            this.lastRunnerBusy = st.busy;
+
+            if (busyChanged) {
+                if (this.streamRenderRaf !== null) {
+                    cancelAnimationFrame(this.streamRenderRaf);
+                    this.streamRenderRaf = null;
+                }
                 this.renderStreamingSlot();
                 this.renderQuestionCard();
                 this.syncComposerState();
+                return;
+            }
+
+            if (this.streamRenderRaf === null) {
+                this.streamRenderRaf = requestAnimationFrame(() => {
+                    this.streamRenderRaf = null;
+                    if (this.activeChatId === changedChatId && this.viewMode === "chat") {
+                        this.renderStreamingSlot();
+                    }
+                });
             }
         });
 
@@ -184,6 +204,10 @@ export class SidebarView {
     }
 
     public destroy(): void {
+        if (this.streamRenderRaf !== null) {
+            cancelAnimationFrame(this.streamRenderRaf);
+            this.streamRenderRaf = null;
+        }
         this.unsubStore?.();
         this.unsubRunner?.();
         this.unsubSideNote?.();
@@ -199,8 +223,14 @@ export class SidebarView {
         if (this.boundDocMouseDownListener) {
             document.removeEventListener("mousedown", this.boundDocMouseDownListener);
         }
+        this.destroyQuestionMiniEditors();
         this.blockInput?.destroy();
         this.graphView?.destroy();
+    }
+
+    private destroyQuestionMiniEditors(): void {
+        for (const ed of this.questionMiniEditors) ed.destroy();
+        this.questionMiniEditors = [];
     }
 
     public selectChat(chatId: string): void {
@@ -349,116 +379,43 @@ export class SidebarView {
             placeholder: "Write a message, press / for blocks, (( to reference notes...",
             getSttModelId: () => this.stores.settingsStore.get().sttModel || "oido_v2a",
             getPillsState: () => {
-                const chat = this.getActiveChat();
+                const chat = this.peekActiveChat();
                 const s = this.stores.settingsStore.get();
-                const provider = chat?.settings?.provider ?? s.activeProvider;
-                const cp = s.customProviders?.find((p) => p.id === provider);
-                const modelLabel =
-                    chat?.settings?.modelId ??
-                    (provider === "deepseek"
-                        ? s.deepseekModel
-                        : provider === "gemini"
-                          ? s.geminiModel
-                          : cp
-                            ? cp.model || cp.name
-                            : s.customModel);
+                const resolved = resolveModelConfig(s, chat?.settings);
+                const modelLabel = resolved.modelLabel || resolved.model || "No AI model";
                 const modeLabel = chat?.kind === "practice" ? "Practice mode" : "Teach mode";
                 const mechanicLabel = s.quizzingMechanic === "explain" ? "Explain" : "Quiz";
                 return { modeLabel, modelLabel, mechanicLabel };
             },
             getModelGroups: (): ModelPickerGroup[] => {
-                const chat = this.getActiveChat();
+                const chat = this.peekActiveChat();
                 const s = this.stores.settingsStore.get();
-                const activeProviderId = chat?.settings?.provider ?? s.activeProvider;
-                const activeCp = s.customProviders?.find((p) => p.id === activeProviderId);
-                const activeModelId =
-                    chat?.settings?.modelId ??
-                    (activeProviderId === "deepseek"
-                        ? s.deepseekModel
-                        : activeProviderId === "gemini"
-                          ? s.geminiModel
-                          : activeCp
-                            ? activeCp.model
-                            : s.customModel);
+                const resolved = resolveModelConfig(s, chat?.settings);
+                const providers = getSiyuanAiProviders();
 
-                const uniq = (list: string[]): string[] => {
-                    const out: string[] = [];
-                    for (const item of list) {
-                        const t = item.trim();
-                        if (t && !out.includes(t)) out.push(t);
-                    }
-                    return out;
-                };
-
-                const groups: ModelPickerGroup[] = [
-                    {
-                        providerId: "deepseek",
-                        providerLabel: "DeepSeek",
-                        models: uniq([
-                            ...(s.cachedDeepseekModels ?? ["deepseek-chat", "deepseek-reasoner"]),
-                            s.deepseekModel,
-                        ]),
-                        activeProviderId,
-                        activeModelId,
-                    },
-                    {
-                        providerId: "gemini",
-                        providerLabel: "Google Gemini",
-                        models: uniq([
-                            ...(s.cachedGeminiModels ?? ["gemini-2.5-flash", "gemini-2.5-pro"]),
-                            s.geminiModel,
-                        ]),
-                        activeProviderId,
-                        activeModelId,
-                    },
-                ];
-
-                for (const cp of s.customProviders ?? []) {
-                    groups.push({
-                        providerId: cp.id,
-                        providerLabel: cp.name || "Custom Provider",
-                        models: uniq([...(cp.cachedModels ?? []), cp.model]),
-                        activeProviderId,
-                        activeModelId,
-                    });
-                }
-
-                const legacyModels = uniq([...(s.cachedCustomModels ?? []), s.customModel]);
-                if (legacyModels.length > 0 || s.customApiKey || s.useSiyuanAiFallback) {
-                    groups.push({
-                        providerId: "custom",
-                        providerLabel: "Custom / SiYuan",
-                        models: legacyModels.length > 0 ? legacyModels : ["gpt-4o"],
-                        activeProviderId,
-                        activeModelId,
-                    });
-                }
-
-                return groups;
+                return providers.map((p) => ({
+                    providerId: p.id,
+                    providerLabel: p.unsupportedAuth ? `${p.displayName} (Account auth)` : p.displayName,
+                    models: p.models.map((m) => ({
+                        id: m.id,
+                        label: m.displayName || m.name,
+                    })),
+                    activeProviderId: resolved.provider,
+                    activeModelId: resolved.modelId,
+                }));
             },
             onSelectModel: (providerId: string, modelId: string) => {
-                const s = this.stores.settingsStore.get();
-                if (providerId === "deepseek") {
-                    this.stores.settingsStore.save({ activeProvider: "deepseek", deepseekModel: modelId });
-                } else if (providerId === "gemini") {
-                    this.stores.settingsStore.save({ activeProvider: "gemini", geminiModel: modelId });
-                } else if (providerId === "custom") {
-                    this.stores.settingsStore.save({ activeProvider: "custom", customModel: modelId });
-                } else {
-                    const updated = (s.customProviders ?? []).map((p) =>
-                        p.id === providerId ? { ...p, model: modelId } : p,
-                    );
-                    this.stores.settingsStore.save({ activeProvider: providerId, customProviders: updated });
-                }
+                this.stores.settingsStore.save({ activeProvider: providerId, activeModel: modelId });
 
                 const chat = this.getActiveChat();
-                if (chat?.settings) {
-                    chat.settings = { ...chat.settings, provider: providerId, modelId };
+                if (chat) {
+                    chat.settings = { ...(chat.settings ?? {}), provider: providerId, modelId };
                     this.stores.chatStore.saveChat(chat);
                 }
-                showMessage(`Model: ${modelId}`, 2000, "info");
+                const resolved = resolveModelConfig(this.stores.settingsStore.get(), { provider: providerId, modelId });
+                showMessage(`Model: ${resolved.modelLabel || modelId}`, 2000, "info");
             },
-            onOpenSettings: () => this.callbacks.onOpenSettings(),
+            onOpenSettings: () => (this.callbacks.onOpenSiyuanAiSettings ?? this.callbacks.onOpenSettings)(),
             onAttachActiveNote: () => {
                 const docId = this.getActiveSiyuanDocId();
                 if (!docId) {
@@ -483,57 +440,31 @@ export class SidebarView {
                 }
             },
             onCycleModel: () => {
-                const s = this.stores.settingsStore.get();
-                const provider = s.activeProvider;
-                const models =
-                    provider === "deepseek"
-                        ? s.cachedDeepseekModels || ["deepseek-chat", "deepseek-reasoner"]
-                        : provider === "gemini"
-                          ? s.cachedGeminiModels || ["gemini-2.5-flash", "gemini-2.5-pro"]
-                          : s.cachedCustomModels?.length
-                            ? s.cachedCustomModels
-                            : [s.customModel || "gpt-4o"];
-
-                const currentModel =
-                    provider === "deepseek"
-                        ? s.deepseekModel
-                        : provider === "gemini"
-                          ? s.geminiModel
-                          : s.customModel;
-
-                const currIdx = models.indexOf(currentModel);
-                if (currIdx !== -1 && currIdx < models.length - 1) {
-                    const nextModel = models[currIdx + 1];
-                    if (provider === "deepseek") {
-                        this.stores.settingsStore.save({ deepseekModel: nextModel });
-                    } else if (provider === "gemini") {
-                        this.stores.settingsStore.save({ geminiModel: nextModel });
-                    } else {
-                        this.stores.settingsStore.save({ customModel: nextModel });
-                    }
-                    showMessage(`Model: ${nextModel}`, 2000, "info");
-                } else {
-                    const nextProvider: ProviderId =
-                        provider === "deepseek" ? "gemini" : provider === "gemini" ? "custom" : "deepseek";
-                    const nextModels =
-                        nextProvider === "deepseek"
-                            ? s.cachedDeepseekModels || ["deepseek-chat", "deepseek-reasoner"]
-                            : nextProvider === "gemini"
-                              ? s.cachedGeminiModels || ["gemini-2.5-flash", "gemini-2.5-pro"]
-                              : s.cachedCustomModels?.length
-                                ? s.cachedCustomModels
-                                : [s.customModel || "gpt-4o"];
-                    const nextModel = nextModels[0] || (nextProvider === "deepseek" ? "deepseek-chat" : "gemini-2.5-flash");
-
-                    if (nextProvider === "deepseek") {
-                        this.stores.settingsStore.save({ activeProvider: nextProvider, deepseekModel: nextModel });
-                    } else if (nextProvider === "gemini") {
-                        this.stores.settingsStore.save({ activeProvider: nextProvider, geminiModel: nextModel });
-                    } else {
-                        this.stores.settingsStore.save({ activeProvider: nextProvider, customModel: nextModel });
-                    }
-                    showMessage(`Switched to ${nextProvider}: ${nextModel}`, 2000, "info");
+                const providers = getSiyuanAiProviders().filter((p) => !p.unsupportedAuth);
+                const flat = providers.flatMap((p) =>
+                    p.models.map((m) => ({
+                        providerId: p.id,
+                        providerName: p.displayName,
+                        modelId: m.id,
+                        modelLabel: m.displayName || m.name,
+                    })),
+                );
+                if (flat.length === 0) {
+                    showMessage("No AI providers configured in SiYuan Settings → AI.", 2500, "info");
+                    return;
                 }
+                const chat = this.getActiveChat();
+                const resolved = resolveModelConfig(this.stores.settingsStore.get(), chat?.settings);
+                const currIdx = flat.findIndex(
+                    (item) => item.providerId === resolved.provider && item.modelId === resolved.modelId,
+                );
+                const next = flat[(currIdx + 1) % flat.length]!;
+                this.stores.settingsStore.save({ activeProvider: next.providerId, activeModel: next.modelId });
+                if (chat) {
+                    chat.settings = { ...(chat.settings ?? {}), provider: next.providerId, modelId: next.modelId };
+                    this.stores.chatStore.saveChat(chat);
+                }
+                showMessage(`Model: ${next.modelLabel}`, 2000, "info");
             },
             onToggleMechanic: () => {
                 const s = this.stores.settingsStore.get();
@@ -586,6 +517,7 @@ export class SidebarView {
     }
 
     private renderAllChat(): void {
+        this.lastRunnerBusy = this.activeChatId ? this.runner.getState(this.activeChatId).busy : false;
         this.renderHeaderSelect();
         this.renderPlanStrip();
         this.renderTranscript();
@@ -597,6 +529,11 @@ export class SidebarView {
     private getActiveChat(): ChatRecord | null {
         if (!this.activeChatId) return null;
         return this.stores.chatStore.getChat(this.activeChatId);
+    }
+
+    private peekActiveChat(): Readonly<ChatRecord> | null {
+        if (!this.activeChatId) return null;
+        return this.stores.peekChat(this.activeChatId);
     }
 
     private formatRelativeTime(iso: string): string {
@@ -616,7 +553,7 @@ export class SidebarView {
 
     private renderHeaderSelect(): void {
         const chats = this.stores.chatStore.listChats();
-        const activeChat = this.getActiveChat();
+        const activeChat = this.peekActiveChat();
         if (this.sessionTitleEl) {
             if (this.viewMode === "chats") {
                 this.sessionTitleEl.textContent = "Chats";
@@ -679,7 +616,7 @@ export class SidebarView {
             this.planStripEl.style.display = "none";
             return;
         }
-        const chat = this.getActiveChat();
+        const chat = this.peekActiveChat();
         const tree = chat?.tree;
         if (!chat || !tree || tree.nodes.length === 0) {
             this.planStripEl.style.display = "none";
@@ -734,7 +671,7 @@ export class SidebarView {
     }
 
     private renderTranscript(): void {
-        const chat = this.getActiveChat();
+        const chat = this.peekActiveChat();
         const transcriptEl = this.rootElement.querySelector(".lh-transcript") as HTMLElement;
         if (!chat) {
             transcriptEl.innerHTML = "";
@@ -1056,7 +993,8 @@ export class SidebarView {
     }
 
     private renderQuestionCard(): void {
-        const chat = this.getActiveChat();
+        this.destroyQuestionMiniEditors();
+        const chat = this.peekActiveChat();
         if (!chat) {
             this.questionSlotEl.innerHTML = "";
             return;
@@ -1087,30 +1025,35 @@ export class SidebarView {
             }
             const draft = this.questionDraft;
             const confValue = CONFIDENCE_STOPS[draft.confidenceIndex] ?? 50;
+            const showConfidence = qd.kind !== "ask";
+            const kindLabel =
+                pendingQ.tool === "probe" || pendingQ.tool === "recall"
+                    ? "Diagnostic Probe"
+                    : pendingQ.tool === "quiz" || pendingQ.tool === "explain"
+                      ? "Check Understanding"
+                      : "Question";
 
             this.questionSlotEl.innerHTML = `
                 <div class="lh-question-card">
+                    <div class="lh-question-card__eyebrow">${kindLabel}</div>
                     <div class="lh-question-card__q b3-typography">${renderMarkdown(qd.question)}</div>
                     ${qd.context ? `<div class="lh-question-card__ctx b3-typography">${renderMarkdown(qd.context)}</div>` : ""}
 
                     ${
                         qd.mode === "text"
-                            ? `
-                        <textarea class="b3-text-field fn__block lh-q-freetext" rows="2" placeholder="Type your answer...">${escapeHtml(
-                            draft.freeText,
-                        )}</textarea>
-                    `
+                            ? `<div class="lh-q-freetext-host"></div>`
                             : `
                         <div class="lh-question-card__options">
                             ${qd.options
                                 .map((opt, idx) => {
                                     const isSel = draft.selectedValues.has(opt.value);
+                                    const cleanLabel = opt.label.replace(/\s*\(recommended\)\s*$/i, "").trim();
                                     return `
                                         <div class="lh-opt ${isSel ? "lh-opt--selected" : ""}" data-action="toggle-option" data-opt-value="${escapeHtml(
                                         opt.value,
                                     )}">
                                             <span class="lh-opt__key">${idx + 1}</span>
-                                            <div class="lh-opt__body b3-typography">${renderMarkdown(opt.label)}</div>
+                                            <div class="lh-opt__body b3-typography">${renderInlineMarkdown(cleanLabel)}</div>
                                         </div>
                                     `;
                                 })
@@ -1118,9 +1061,9 @@ export class SidebarView {
                             ${
                                 qd.kind === "ask"
                                     ? `
-                                <div class="lh-opt ${draft.otherSelected ? "lh-opt--selected" : ""}" data-action="toggle-other">
+                                <div class="lh-opt lh-opt--other ${draft.otherSelected ? "lh-opt--selected" : ""}" data-action="toggle-other">
                                     <span class="lh-opt__key">+</span>
-                                    <input type="text" class="b3-text-field fn__block lh-q-other" placeholder="Other..." value="${escapeHtml(
+                                    <input type="text" class="lh-q-other" placeholder="Other..." value="${escapeHtml(
                                         draft.otherText,
                                     )}" />
                                 </div>
@@ -1132,24 +1075,15 @@ export class SidebarView {
                     }
 
                     <div class="lh-q-thinking-wrap">
-                        <div class="lh-q-thinking-label-row">
-                            <label class="lh-q-thinking-label">Thinking (optional — share your reasoning, hunches, or confusion)</label>
-                            <button type="button" class="lh-q-mic-btn" data-action="toggle-thinking-mic" title="Voice your thinking (local)">${ICON.mic}<span>Speak</span></button>
-                        </div>
-                        <div class="lh-voice-bar lh-voice-bar--question fn__none">
-                            <canvas class="lh-voice-waveform"></canvas>
-                            <span class="lh-voice-status">Listening...</span>
-                        </div>
-                        <textarea class="b3-text-field fn__block lh-q-thinking" rows="2" placeholder="Think out loud... how are you approaching this?">${escapeHtml(
-                            draft.thinking,
-                        )}</textarea>
+                        <label class="lh-q-thinking-label">Thinking <span class="lh-q-thinking-opt">(optional)</span></label>
+                        <div class="lh-q-thinking-host"></div>
                     </div>
 
                     ${
-                        qd.kind === "quiz"
+                        showConfidence
                             ? `
                         <div class="lh-conf-bar">
-                            <span>Confidence:</span>
+                            <span>Confidence</span>
                             <div class="lh-conf-bar__stops">
                                 ${CONFIDENCE_STOPS.map(
                                     (stop, sIdx) => `
@@ -1165,27 +1099,64 @@ export class SidebarView {
                     }
 
                     <div class="lh-question-card__actions">
-                        <button class="b3-button" type="button" data-action="submit-question-answer">
-                            Submit${qd.kind === "quiz" ? ` (${confValue}%)` : ""}
+                        <button class="lh-q-btn lh-q-btn--primary" type="button" data-action="submit-question-answer">
+                            Submit${showConfidence ? ` · ${confValue}%` : ""}
                         </button>
-                        ${
-                            qd.kind !== "ask"
-                                ? `<button class="b3-button b3-button--outline" type="button" data-action="submit-dont-know">I don't know</button>`
-                                : ""
-                        }
-                        <button class="b3-button b3-button--cancel" type="button" data-action="skip-question">Skip</button>
+                        <button class="lh-q-btn lh-q-btn--ghost" type="button" data-action="submit-dont-know">I don't know</button>
+                        <button class="lh-q-btn lh-q-btn--subtle" type="button" data-action="skip-question">Skip</button>
                     </div>
                 </div>
             `;
 
-            const ftEl = this.questionSlotEl.querySelector(".lh-q-freetext") as HTMLTextAreaElement | null;
-            ftEl?.addEventListener("input", () => {
-                draft.freeText = ftEl.value;
-            });
-            const thinkingEl = this.questionSlotEl.querySelector(".lh-q-thinking") as HTMLTextAreaElement | null;
-            thinkingEl?.addEventListener("input", () => {
-                draft.thinking = thinkingEl.value;
-            });
+            const submitCurrentQuestion = () => {
+                if (!this.activeChatId || !this.questionDraft) return;
+                const d = this.questionDraft;
+                const c = CONFIDENCE_STOPS[d.confidenceIndex] ?? 50;
+                this.questionDraft = null;
+                void this.runner.submitQuestionAnswer(this.activeChatId, {
+                    dontKnow: false,
+                    values: Array.from(d.selectedValues),
+                    other: d.otherSelected ? d.otherText : undefined,
+                    text: d.freeText,
+                    thinking: d.thinking,
+                    confidence: c,
+                });
+            };
+
+            const ftHost = this.questionSlotEl.querySelector(".lh-q-freetext-host") as HTMLElement | null;
+            if (ftHost) {
+                this.questionMiniEditors.push(
+                    new SiYuanMiniEditor(ftHost, {
+                        app: this.callbacks.app,
+                        placeholder: "Type your answer... (/ for blocks, (( to reference notes)",
+                        initialText: draft.freeText,
+                        enableVoice: true,
+                        getSttModelId: () => this.stores.settingsStore.get().sttModel || "oido_v2a",
+                        onChange: (val) => {
+                            draft.freeText = val;
+                        },
+                        onSubmit: submitCurrentQuestion,
+                    }),
+                );
+            }
+
+            const thinkingHost = this.questionSlotEl.querySelector(".lh-q-thinking-host") as HTMLElement | null;
+            if (thinkingHost) {
+                this.questionMiniEditors.push(
+                    new SiYuanMiniEditor(thinkingHost, {
+                        app: this.callbacks.app,
+                        placeholder: "Share your reasoning, hunches, or where you're unsure...",
+                        initialText: draft.thinking,
+                        enableVoice: true,
+                        getSttModelId: () => this.stores.settingsStore.get().sttModel || "oido_v2a",
+                        onChange: (val) => {
+                            draft.thinking = val;
+                        },
+                        onSubmit: submitCurrentQuestion,
+                    }),
+                );
+            }
+
             const otherEl = this.questionSlotEl.querySelector(".lh-q-other") as HTMLInputElement | null;
             otherEl?.addEventListener("input", () => {
                 draft.otherText = otherEl.value;
