@@ -102,6 +102,8 @@ export class SiYuanBlockInput {
     private opts: SiYuanBlockInputOptions;
     private protyleInstance: Protyle | null = null;
     private busy = false;
+    private stoppable = false;
+    private lastIsEmpty = true;
 
     private cardEl!: HTMLElement;
     private protyleHostEl!: HTMLElement;
@@ -465,6 +467,48 @@ export class SiYuanBlockInput {
         this.syncEmptyState();
     }
 
+    /** Replace composer contents and attachments with a restored draft (used by Undo). */
+    public setDraft(draft: {
+        text?: string;
+        images?: NoteImageAttachment[];
+        files?: UploadedFileAttachment[];
+    }): void {
+        this.clear();
+        const wysiwygEl = this.getWysiwygElement();
+        const text = (draft.text ?? "").replace(/\r\n/g, "\n");
+        if (wysiwygEl && text.length > 0) {
+            const lines = text.split("\n");
+            wysiwygEl.innerHTML = lines
+                .map((line) => {
+                    const id = this.newNodeId();
+                    return `<div data-node-id="${id}" data-type="NodeParagraph" class="p"><div contenteditable="true" spellcheck="false">${escapeHtml(line)}</div><div class="protyle-attr" contenteditable="false">\u200B</div></div>`;
+                })
+                .join("");
+        }
+        if (draft.images && draft.images.length > 0) {
+            this.pendingImages = draft.images.map((img) => ({ ...img }));
+        }
+        if (draft.files && draft.files.length > 0) {
+            this.pendingFiles = draft.files.map((f) => ({ ...f }));
+        }
+        this.renderPendingAttachments();
+        this.syncEmptyState();
+        this.focus();
+        // Move caret to end of last paragraph
+        if (wysiwygEl) {
+            const editables = wysiwygEl.querySelectorAll('[contenteditable="true"]');
+            const lastEditable = editables.length > 0 ? (editables[editables.length - 1] as HTMLElement) : null;
+            if (lastEditable) {
+                const range = document.createRange();
+                range.selectNodeContents(lastEditable);
+                range.collapse(false);
+                const sel = window.getSelection();
+                sel?.removeAllRanges();
+                sel?.addRange(range);
+            }
+        }
+    }
+
     public focus(): void {
         const wysiwygEl = this.getWysiwygElement();
         const editable =
@@ -472,18 +516,28 @@ export class SiYuanBlockInput {
         editable?.focus();
     }
 
-    public setBusy(busy: boolean): void {
+    public setBusy(busy: boolean, hasPendingQuestion = false): void {
         this.busy = busy;
-        if (busy) {
+        this.stoppable = hasPendingQuestion;
+        this.syncActionButton(this.lastIsEmpty);
+    }
+
+    private syncActionButton(isEmpty: boolean): void {
+        const showStop = this.busy || (this.stoppable && isEmpty);
+        if (showStop) {
             this.actionBtnEl.innerHTML = STOP_SQUARE_SVG;
             this.actionBtnEl.classList.add("lh-send-plane-btn--stop");
             this.actionBtnEl.classList.remove("lh-send-plane-btn--empty");
-            this.actionBtnEl.title = "Stop generating";
+            this.actionBtnEl.title = this.busy ? "Stop generating" : "Stop / dismiss question";
         } else {
             this.actionBtnEl.innerHTML = PAPER_PLANE_SVG;
             this.actionBtnEl.classList.remove("lh-send-plane-btn--stop");
             this.actionBtnEl.title = "Send (Enter)";
-            this.syncEmptyState();
+            if (isEmpty) {
+                this.actionBtnEl.classList.add("lh-send-plane-btn--empty");
+            } else {
+                this.actionBtnEl.classList.remove("lh-send-plane-btn--empty");
+            }
         }
     }
 
@@ -777,16 +831,14 @@ export class SiYuanBlockInput {
         const hasText = this.getPlainText().length > 0;
         const hasPendingAttachments = this.pendingImages.length > 0 || this.pendingFiles.length > 0;
         const isEmpty = !hasText && !hasBlockRef && !hasImage && !hasNonParagraphBlock && !hasPendingAttachments;
+        this.lastIsEmpty = isEmpty;
 
         if (isEmpty) {
             this.protyleHostEl.classList.add("lh-composer-card__editor--empty");
-            if (!this.busy) {
-                this.actionBtnEl.classList.add("lh-send-plane-btn--empty");
-            }
         } else {
             this.protyleHostEl.classList.remove("lh-composer-card__editor--empty");
-            this.actionBtnEl.classList.remove("lh-send-plane-btn--empty");
         }
+        this.syncActionButton(isEmpty);
     }
 
     private closeModelMenu(): void {
@@ -990,7 +1042,7 @@ export class SiYuanBlockInput {
         // Click on the paper-plane Send / Stop icon button
         this.actionBtnEl.addEventListener("click", (e) => {
             e.preventDefault();
-            if (this.busy) {
+            if (this.busy || (this.stoppable && this.lastIsEmpty)) {
                 this.opts.onStop();
             } else {
                 this.submit();

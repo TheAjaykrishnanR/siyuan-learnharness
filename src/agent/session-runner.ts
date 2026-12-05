@@ -454,6 +454,23 @@ export class SessionRunner {
         await this.runAgentTurn(chatId);
     }
 
+    /** Stop/dismiss the currently open question card without auto-continuing the agent. */
+    public stopPendingQuestion(chatId: string): boolean {
+        const record = this.deps.chatStore.getChat(chatId);
+        if (!record) return false;
+        const pending = danglingQuestionOf(record.messages);
+        if (!pending) return false;
+
+        const qd = buildQuestionDataFromToolCall(pending.toolCallId, pending.tool, pending.input);
+        const ans = dismissedAnswer(qd.kind, qd.question);
+        const resultMsg = newAnswerResult(pending.toolCallId, pending.tool, ans);
+
+        record.messages.push(resultMsg);
+        this.deps.chatStore.saveChat(record);
+        this.emit(chatId);
+        return true;
+    }
+
     /** Skip the currently open question and immediately continue the agent turn. */
     public dismissQuestion(chatId: string): void {
         const record = this.deps.chatStore.getChat(chatId);

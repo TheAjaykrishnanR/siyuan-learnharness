@@ -68,6 +68,9 @@ const ICON = {
     doc: `<svg class="lh-svg-icon" viewBox="0 0 24 24" width="12" height="12"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>`,
     image: `<svg class="lh-svg-icon" viewBox="0 0 24 24" width="12" height="12"><rect x="3" y="3" width="18" height="18" rx="2"/><circle cx="8.5" cy="8.5" r="1.5"/><polyline points="21 15 16 10 5 21"/></svg>`,
     thought: `<svg class="lh-svg-icon" viewBox="0 0 24 24" width="12" height="12"><path d="M12 2a7 7 0 0 0-4 12.7c.6.5 1 1.3 1 2.1V18h6v-1.2c0-.8.4-1.6 1-2.1A7 7 0 0 0 12 2z"/><path d="M9 21h6"/></svg>`,
+    copy: `<svg class="lh-svg-icon" viewBox="0 0 24 24" width="13" height="13"><rect x="9" y="9" width="13" height="13" rx="2" ry="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></svg>`,
+    check: `<svg class="lh-svg-icon" viewBox="0 0 24 24" width="13" height="13"><polyline points="20 6 9 17 4 12"/></svg>`,
+    undo: `<svg class="lh-svg-icon" viewBox="0 0 24 24" width="13" height="13"><path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 5.5 5.5a5.5 5.5 0 0 1-5.5 5.5H11"/></svg>`,
 };
 
 export interface SidebarCallbacks {
@@ -473,7 +476,12 @@ export class SidebarView {
             },
             onSubmit: (payload) => void this.handleUserSubmit(payload),
             onStop: () => {
-                if (this.activeChatId) this.runner.abortTurn(this.activeChatId);
+                if (!this.activeChatId) return;
+                if (this.runner.getState(this.activeChatId).busy) {
+                    this.runner.abortTurn(this.activeChatId);
+                } else if (this.runner.stopPendingQuestion(this.activeChatId)) {
+                    this.questionDraft = null;
+                }
             },
         });
 
@@ -536,9 +544,9 @@ export class SidebarView {
         return this.stores.peekChat(this.activeChatId);
     }
 
-    private formatRelativeTime(iso: string): string {
-        const ts = Date.parse(iso);
-        if (Number.isNaN(ts)) return "";
+    private formatRelativeTime(isoOrTs: string | number): string {
+        const ts = typeof isoOrTs === "number" ? isoOrTs : Date.parse(isoOrTs);
+        if (Number.isNaN(ts) || ts <= 0) return "";
         const diffSec = Math.max(0, Math.floor((Date.now() - ts) / 1000));
         if (diffSec < 60) return "Just now";
         const diffMin = Math.floor(diffSec / 60);
@@ -546,8 +554,8 @@ export class SidebarView {
         const diffHr = Math.floor(diffMin / 60);
         if (diffHr < 24) return `${diffHr}h ago`;
         const diffDay = Math.floor(diffHr / 24);
-        if (diffDay === 1) return "Yesterday";
-        if (diffDay < 7) return `${diffDay}d ago`;
+        if (diffDay === 1) return "1d ago";
+        if (diffDay < 30) return `${diffDay}d ago`;
         return new Date(ts).toLocaleDateString(undefined, { month: "short", day: "numeric" });
     }
 
@@ -740,9 +748,15 @@ export class SidebarView {
                               .join("")}</div>`
                         : "";
                 const textHtml = m.content.trim() ? renderMarkdown(m.content) : "";
+                const timeStr = m.timestamp ? this.formatRelativeTime(m.timestamp) : "";
                 blocksHtml.push(`
-                    <div class="lh-msg lh-msg--user">
+                    <div class="lh-msg lh-msg--user" data-msg-id="${escapeHtml(m.id)}">
                         <div class="lh-msg__bubble b3-typography">${imgsHtml}${filesHtml}${textHtml}</div>
+                        <div class="lh-msg__meta">
+                            ${timeStr ? `<span class="lh-msg__time">${escapeHtml(timeStr)}</span>` : ""}
+                            <button type="button" class="lh-msg-action-btn" data-action="copy-user-msg" data-msg-id="${escapeHtml(m.id)}" title="Copy message" aria-label="Copy message">${ICON.copy}</button>
+                            <button type="button" class="lh-msg-action-btn" data-action="undo-user-msg" data-msg-id="${escapeHtml(m.id)}" title="Undo to here" aria-label="Undo to here">${ICON.undo}</button>
+                        </div>
                     </div>
                 `);
                 continue;
@@ -773,9 +787,15 @@ export class SidebarView {
                     }
                 } else if (m.customType === "practice-thinking") {
                     const details = (m.details ?? {}) as { text?: string };
+                    const timeStr = m.timestamp ? this.formatRelativeTime(m.timestamp) : "";
                     blocksHtml.push(`
-                        <div class="lh-msg lh-msg--user">
+                        <div class="lh-msg lh-msg--user" data-msg-id="${escapeHtml(m.id)}">
                             <div class="lh-msg__bubble b3-typography">${renderMarkdown(details.text || m.content)}</div>
+                            <div class="lh-msg__meta">
+                                ${timeStr ? `<span class="lh-msg__time">${escapeHtml(timeStr)}</span>` : ""}
+                                <button type="button" class="lh-msg-action-btn" data-action="copy-user-msg" data-msg-id="${escapeHtml(m.id)}" title="Copy message" aria-label="Copy message">${ICON.copy}</button>
+                                <button type="button" class="lh-msg-action-btn" data-action="undo-user-msg" data-msg-id="${escapeHtml(m.id)}" title="Undo to here" aria-label="Undo to here">${ICON.undo}</button>
+                            </div>
                         </div>
                     `);
                 }
@@ -1195,9 +1215,10 @@ export class SidebarView {
     }
 
     private syncComposerState(): void {
-        const chat = this.getActiveChat();
+        const chat = this.peekActiveChat();
         const busy = chat ? this.runner.getState(chat.id).busy : false;
-        this.blockInput?.setBusy(busy);
+        const hasPendingQuestion = Boolean(chat && !busy && danglingQuestionOf(chat.messages));
+        this.blockInput?.setBusy(busy, hasPendingQuestion);
         this.blockInput?.refreshPills();
     }
 
@@ -1407,6 +1428,32 @@ export class SidebarView {
             } else if (action === "open-siyuan-doc") {
                 const docId = target.dataset.docId;
                 if (docId) this.callbacks.onOpenSiyuanDoc(docId);
+            } else if (action === "copy-user-msg") {
+                const msgId = target.dataset.msgId;
+                const chat = this.peekActiveChat();
+                if (!msgId || !chat) return;
+                const msg = chat.messages.find((m) => m.id === msgId);
+                if (!msg) return;
+                const rawText =
+                    msg.role === "custom" && msg.customType === "practice-thinking"
+                        ? String((msg.details as { text?: string } | undefined)?.text ?? msg.content ?? "")
+                        : msg.role === "user"
+                          ? msg.content
+                          : "";
+                if (!rawText) return;
+                void this.copyTextToClipboard(rawText).then((ok) => {
+                    if (ok) {
+                        target.innerHTML = ICON.check;
+                        target.classList.add("lh-msg-action-btn--done");
+                        setTimeout(() => {
+                            target.innerHTML = ICON.copy;
+                            target.classList.remove("lh-msg-action-btn--done");
+                        }, 1400);
+                    }
+                });
+            } else if (action === "undo-user-msg") {
+                const msgId = target.dataset.msgId;
+                if (msgId) this.undoUserMessage(msgId);
             } else if (action === "toggle-option") {
                 const val = target.dataset.optValue;
                 const chat = this.getActiveChat();
@@ -2155,5 +2202,75 @@ export class SidebarView {
                 threadId: sn.id,
             });
         });
+    }
+
+    private async copyTextToClipboard(text: string): Promise<boolean> {
+        try {
+            if (navigator.clipboard?.writeText) {
+                await navigator.clipboard.writeText(text);
+                return true;
+            }
+        } catch {
+            // Fallback below
+        }
+        try {
+            const ta = document.createElement("textarea");
+            ta.value = text;
+            ta.style.position = "fixed";
+            ta.style.opacity = "0";
+            document.body.appendChild(ta);
+            ta.select();
+            const ok = document.execCommand("copy");
+            ta.remove();
+            return ok;
+        } catch {
+            return false;
+        }
+    }
+
+    /** Revert conversation to right before the given user message and restore it into the composer. */
+    private undoUserMessage(msgId: string): void {
+        const chat = this.getActiveChat();
+        if (!chat) return;
+        const idx = chat.messages.findIndex((m) => m.id === msgId);
+        if (idx === -1) return;
+
+        const targetMsg = chat.messages[idx]!;
+        const restoredText =
+            targetMsg.role === "custom" && targetMsg.customType === "practice-thinking"
+                ? String((targetMsg.details as { text?: string } | undefined)?.text ?? targetMsg.content ?? "")
+                : targetMsg.role === "user"
+                  ? targetMsg.content
+                  : "";
+        const restoredImages = targetMsg.role === "user" ? targetMsg.images : undefined;
+        const restoredFiles = targetMsg.role === "user" ? targetMsg.files : undefined;
+
+        this.runner.abortTurn(chat.id);
+
+        // Also drop any siyuan-note-context custom messages immediately attached for this same turn
+        let cutIdx = idx;
+        while (
+            cutIdx > 0 &&
+            chat.messages[cutIdx - 1]?.role === "custom" &&
+            (chat.messages[cutIdx - 1] as { customType?: string }).customType === "siyuan-note-context" &&
+            Math.abs((chat.messages[cutIdx - 1]?.timestamp ?? 0) - (targetMsg.timestamp ?? 0)) < 3000
+        ) {
+            cutIdx--;
+        }
+
+        chat.messages = chat.messages.slice(0, cutIdx);
+        const remainingIds = new Set(chat.messages.map((m) => m.id));
+        if (chat.sideNotes) {
+            chat.sideNotes = chat.sideNotes.filter((sn) => remainingIds.has(sn.messageId));
+        }
+
+        this.questionDraft = null;
+        this.stores.chatStore.saveChat(chat);
+        this.blockInput.setDraft({
+            text: restoredText,
+            images: restoredImages,
+            files: restoredFiles,
+        });
+        showMessage("Reverted to message", 2000, "info");
     }
 }
