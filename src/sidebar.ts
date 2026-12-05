@@ -36,6 +36,7 @@ import {
 } from "./core/question-core";
 import { getSiyuanAiProviders, resolveModelConfig } from "./agent/llm-client";
 import {
+    captureBlockDrawingSnapshot,
     extractAssetImagePaths,
     getActiveSiyuanDocId,
     getBlockById,
@@ -314,17 +315,29 @@ export class SidebarView {
 
         try {
             const targetParts: string[] = [];
+            const capturedDrawings: Array<{ path: string; dataUrl: string }> = [];
             let primaryHPath = "";
             let primaryRootId = blockIds[0]!;
 
             for (const id of blockIds) {
                 const res = await readBlockMd(id);
-                if (res.md) targetParts.push(res.md);
+                const drawing = await captureBlockDrawingSnapshot(id, "freehand-focus");
+                if (drawing) {
+                    capturedDrawings.push(drawing);
+                    const cleanedMd = res.md.replace(/<iframe[\s\S]*?<\/iframe>/gi, "").trim();
+                    targetParts.push(
+                        cleanedMd
+                            ? `${cleanedMd}\n\n[Handwritten drawing / diagram attached as image: ${drawing.path}]`
+                            : `[Handwritten drawing / diagram attached as image: ${drawing.path}]`,
+                    );
+                } else if (res.md) {
+                    targetParts.push(res.md);
+                }
                 if (!primaryHPath && res.hPath) primaryHPath = res.hPath;
                 if (res.rootId) primaryRootId = res.rootId;
             }
 
-            if (targetParts.length === 0) {
+            if (targetParts.length === 0 && capturedDrawings.length === 0) {
                 showMessage("Could not read content from the selected block.", 3000, "info");
                 return;
             }
@@ -338,21 +351,34 @@ export class SidebarView {
             const belowParts: string[] = [];
             for (const id of belowIds) {
                 const res = await readBlockMd(id);
-                if (res.md) belowParts.push(res.md);
+                const drawing = await captureBlockDrawingSnapshot(id, "freehand-attempt");
+                if (drawing) {
+                    capturedDrawings.push(drawing);
+                    const cleanedMd = res.md.replace(/<iframe[\s\S]*?<\/iframe>/gi, "").trim();
+                    belowParts.push(
+                        cleanedMd
+                            ? `${cleanedMd}\n\n[Learner's handwritten attempt / diagram below attached as image: ${drawing.path}]`
+                            : `[Learner's handwritten attempt / diagram below attached as image: ${drawing.path}]`,
+                    );
+                } else if (res.md) {
+                    belowParts.push(res.md);
+                }
             }
 
             const targetMd = targetParts.join("\n\n").slice(0, 4000);
             const aboveMd = aboveParts.join("\n\n").slice(0, 1200);
             const belowMd = belowParts.join("\n\n").slice(0, 3000);
 
-            // Load embedded images from the focused block(s) and any attempt images right below
+            // Load embedded images from the focused block(s) and any attempt images right below,
+            // plus any live drawing snapshots (e.g. siyuan-perfect-freehand).
             const imagePaths = Array.from(
                 new Set([
                     ...extractAssetImagePaths(targetMd),
                     ...extractAssetImagePaths(belowMd),
                 ]),
-            ).slice(0, 4);
-            const images = imagePaths.length > 0 ? await readSiyuanImages(imagePaths, 4) : [];
+            ).slice(0, Math.max(0, 4 - capturedDrawings.length));
+            const assetImages = imagePaths.length > 0 ? await readSiyuanImages(imagePaths, 4) : [];
+            const images = [...capturedDrawings, ...assetImages].slice(0, 4);
 
             const sections: string[] = [`### Focused Block\n${targetMd}`];
             if (aboveMd) {

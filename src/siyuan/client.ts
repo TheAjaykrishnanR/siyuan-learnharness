@@ -405,6 +405,138 @@ export function getActiveSiyuanDocId(): string | null {
 }
 
 /**
+ * Rasterize an SVG element (such as siyuan-perfect-freehand's `<svg id="canvas">`) to a crisp PNG data URL,
+ * cropping tightly around its strokes with a clean white background.
+ */
+async function rasterizeSvgToPng(svg: SVGSVGElement): Promise<string | null> {
+    const strokesGroup = (svg.querySelector("#strokes-group") as SVGGElement | null) ?? svg;
+    let bbox: DOMRect;
+    try {
+        bbox = strokesGroup.getBBox();
+    } catch {
+        return null;
+    }
+    if (!bbox || bbox.width <= 0 || bbox.height <= 0) {
+        return null;
+    }
+
+    const pad = 20;
+    const minX = bbox.x - pad;
+    const minY = bbox.y - pad;
+    const width = Math.max(1, Math.ceil(bbox.width + pad * 2));
+    const height = Math.max(1, Math.ceil(bbox.height + pad * 2));
+
+    const cloneSvg = svg.cloneNode(true) as SVGSVGElement;
+    cloneSvg.querySelector("#pen-cursor")?.remove();
+    cloneSvg.setAttribute("xmlns", "http://www.w3.org/2000/svg");
+    cloneSvg.setAttribute("viewBox", `${minX} ${minY} ${width} ${height}`);
+    cloneSvg.setAttribute("width", String(width));
+    cloneSvg.setAttribute("height", String(height));
+
+    const bg = document.createElementNS("http://www.w3.org/2000/svg", "rect");
+    bg.setAttribute("x", String(minX));
+    bg.setAttribute("y", String(minY));
+    bg.setAttribute("width", String(width));
+    bg.setAttribute("height", String(height));
+    bg.setAttribute("fill", "#ffffff");
+    cloneSvg.insertBefore(bg, cloneSvg.firstChild);
+
+    const svgString = new XMLSerializer().serializeToString(cloneSvg);
+    const maxDim = 1600;
+    const baseScale = Math.min(2, window.devicePixelRatio || 2);
+    const fitScale = Math.min(baseScale, maxDim / Math.max(width, height));
+    const scale = Math.max(0.5, fitScale);
+
+    const canvas = document.createElement("canvas");
+    canvas.width = Math.max(1, Math.round(width * scale));
+    canvas.height = Math.max(1, Math.round(height * scale));
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return null;
+
+    return new Promise<string | null>((resolve) => {
+        const img = new Image();
+        const blob = new Blob([svgString], { type: "image/svg+xml;charset=utf-8" });
+        const url = URL.createObjectURL(blob);
+        img.onload = () => {
+            try {
+                ctx.fillStyle = "#ffffff";
+                ctx.fillRect(0, 0, canvas.width, canvas.height);
+                ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+                resolve(canvas.toDataURL("image/png"));
+            } catch {
+                resolve(null);
+            } finally {
+                URL.revokeObjectURL(url);
+            }
+        };
+        img.onerror = () => {
+            URL.revokeObjectURL(url);
+            resolve(null);
+        };
+        img.src = url;
+    });
+}
+
+/**
+ * Capture a live PNG snapshot from a drawing/whiteboard block in the currently open SiYuan editor
+ * (supports same-origin plugin/widget iframes like `siyuan-perfect-freehand` `<svg id="canvas">`,
+ * as well as `<canvas>` elements inside same-origin iframes or directly in the block).
+ */
+export async function captureBlockDrawingSnapshot(
+    blockId: string,
+    label = "drawing",
+): Promise<{ path: string; dataUrl: string } | null> {
+    if (typeof document === "undefined" || !blockId) return null;
+    const escapedId = typeof CSS !== "undefined" && CSS.escape ? CSS.escape(blockId) : blockId.replace(/"/g, '\\"');
+    const blockEl = document.querySelector(
+        `.layout__wnd--active .protyle:not(.fn__none) [data-node-id="${escapedId}"], .protyle:not(.fn__none) [data-node-id="${escapedId}"]`,
+    ) as HTMLElement | null;
+    if (!blockEl) return null;
+
+    // 1. Check same-origin iframes inside the block (e.g. siyuan-perfect-freehand)
+    const iframes = Array.from(blockEl.querySelectorAll("iframe"));
+    for (const iframe of iframes) {
+        try {
+            const doc = iframe.contentDocument;
+            if (!doc) continue;
+
+            const svg = (doc.querySelector("svg#canvas") ?? doc.querySelector("svg")) as SVGSVGElement | null;
+            if (svg) {
+                const dataUrl = await rasterizeSvgToPng(svg);
+                if (dataUrl) {
+                    return { path: `${label}-${blockId.slice(-6)}.png`, dataUrl };
+                }
+            }
+
+            const canvas = doc.querySelector("canvas") as HTMLCanvasElement | null;
+            if (canvas && canvas.width > 0 && canvas.height > 0) {
+                const dataUrl = canvas.toDataURL("image/png");
+                if (dataUrl && dataUrl.length > 64) {
+                    return { path: `${label}-${blockId.slice(-6)}.png`, dataUrl };
+                }
+            }
+        } catch {
+            // Cross-origin iframe; skip safely
+        }
+    }
+
+    // 2. Fallback: direct <canvas> inside the block itself
+    const directCanvas = blockEl.querySelector("canvas") as HTMLCanvasElement | null;
+    if (directCanvas && directCanvas.width > 0 && directCanvas.height > 0) {
+        try {
+            const dataUrl = directCanvas.toDataURL("image/png");
+            if (dataUrl && dataUrl.length > 64) {
+                return { path: `${label}-${blockId.slice(-6)}.png`, dataUrl };
+            }
+        } catch {
+            // Tainted canvas; skip
+        }
+    }
+
+    return null;
+}
+
+/**
  * Insert Markdown into the currently active SiYuan note at the user's last cursor/selection position.
  * Uses SiYuan's official `insertContent` API (which remembers the editor range even after focus moves
  * to the LearnHarness sidebar) with a fallback to `getActiveEditor(false)?.insert(...)`.

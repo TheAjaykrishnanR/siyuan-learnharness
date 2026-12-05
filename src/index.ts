@@ -102,6 +102,27 @@ export default class LearnHarnessPlugin extends Plugin {
         void this.stores.flushAll();
     }
 
+    private async ensureSidebarOpen(): Promise<SidebarView | null> {
+        const dockTypeFull = `${this.name}${DOCK_TYPE}`;
+        const dockBtn = document.querySelector(
+            `.dock__item[data-type="${dockTypeFull}"]`,
+        ) as HTMLElement | null;
+
+        if (dockBtn && !dockBtn.classList.contains("dock__item--active")) {
+            dockBtn.click();
+        } else if (!this.sidebarView && dockBtn) {
+            dockBtn.click();
+        }
+
+        if (this.sidebarView) return this.sidebarView;
+
+        for (let i = 0; i < 20; i++) {
+            await new Promise((r) => setTimeout(r, 30));
+            if (this.sidebarView) return this.sidebarView;
+        }
+        return this.sidebarView ?? null;
+    }
+
     private openSiyuanAiSettings(): void {
         try {
             this.setting?.dialog?.destroy();
@@ -170,11 +191,13 @@ export default class LearnHarnessPlugin extends Plugin {
             icon: "iconLearnHarness",
             label: "Insert Note in LearnHarness Chat",
             click: () => {
-                if (this.sidebarView) {
-                    void this.sidebarView.insertBlockIntoInput(docId);
-                } else {
-                    showMessage("Open the LearnHarness dock from the right sidebar first.", 3000, "info");
-                }
+                void this.ensureSidebarOpen().then((view) => {
+                    if (view) {
+                        void view.insertBlockIntoInput(docId);
+                    } else {
+                        showMessage("Open the LearnHarness dock from the right sidebar first.", 3000, "info");
+                    }
+                });
             },
         });
 
@@ -182,11 +205,13 @@ export default class LearnHarnessPlugin extends Plugin {
             icon: "iconLearnHarness",
             label: "Learn this Note in LearnHarness",
             click: () => {
-                if (this.sidebarView) {
-                    void this.sidebarView.startSessionFromSiyuanNote(docId);
-                } else {
-                    showMessage("Open the LearnHarness dock from the right sidebar first.", 3000, "info");
-                }
+                void this.ensureSidebarOpen().then((view) => {
+                    if (view) {
+                        void view.startSessionFromSiyuanNote(docId);
+                    } else {
+                        showMessage("Open the LearnHarness dock from the right sidebar first.", 3000, "info");
+                    }
+                });
             },
         });
     }
@@ -199,11 +224,13 @@ export default class LearnHarnessPlugin extends Plugin {
             icon: "iconLearnHarness",
             label: "Insert Note in LearnHarness Chat",
             click: () => {
-                if (this.sidebarView) {
-                    void this.sidebarView.insertBlockIntoInput(docId);
-                } else {
-                    showMessage("Open the LearnHarness dock from the right sidebar first.", 3000, "info");
-                }
+                void this.ensureSidebarOpen().then((view) => {
+                    if (view) {
+                        void view.insertBlockIntoInput(docId);
+                    } else {
+                        showMessage("Open the LearnHarness dock from the right sidebar first.", 3000, "info");
+                    }
+                });
             },
         });
 
@@ -211,11 +238,13 @@ export default class LearnHarnessPlugin extends Plugin {
             icon: "iconLearnHarness",
             label: "Learn this Note in LearnHarness",
             click: () => {
-                if (this.sidebarView) {
-                    void this.sidebarView.startSessionFromSiyuanNote(docId);
-                } else {
-                    showMessage("Open the LearnHarness dock from the right sidebar first.", 3000, "info");
-                }
+                void this.ensureSidebarOpen().then((view) => {
+                    if (view) {
+                        void view.startSessionFromSiyuanNote(docId);
+                    } else {
+                        showMessage("Open the LearnHarness dock from the right sidebar first.", 3000, "info");
+                    }
+                });
             },
         });
     }
@@ -264,16 +293,18 @@ export default class LearnHarnessPlugin extends Plugin {
             const blockEl = this.hoveredBlockEl;
             const blockId = blockEl?.dataset?.nodeId;
             if (!blockEl || !blockId) return;
-            if (!this.sidebarView) {
-                showMessage("Open the LearnHarness dock from the right sidebar first.", 3000, "info");
-                return;
-            }
             const { aboveIds, belowIds } = this.collectSurroundingBlockIds(blockEl, blockEl);
             this.hideBlockHoverButton();
-            void this.sidebarView.startSessionFromSiyuanBlocks({
-                blockIds: [blockId],
-                aboveIds,
-                belowIds,
+            void this.ensureSidebarOpen().then((view) => {
+                if (!view) {
+                    showMessage("Open the LearnHarness dock from the right sidebar first.", 3000, "info");
+                    return;
+                }
+                void view.startSessionFromSiyuanBlocks({
+                    blockIds: [blockId],
+                    aboveIds,
+                    belowIds,
+                });
             });
         });
 
@@ -379,15 +410,17 @@ export default class LearnHarnessPlugin extends Plugin {
             icon: "iconLearnHarness",
             label: "Learn with LearnHarness",
             click: () => {
-                if (this.sidebarView) {
-                    void this.sidebarView.startSessionFromSiyuanBlocks({
-                        blockIds,
-                        aboveIds,
-                        belowIds,
-                    });
-                } else {
-                    showMessage("Open the LearnHarness dock from the right sidebar first.", 3000, "info");
-                }
+                void this.ensureSidebarOpen().then((view) => {
+                    if (view) {
+                        void view.startSessionFromSiyuanBlocks({
+                            blockIds,
+                            aboveIds,
+                            belowIds,
+                        });
+                    } else {
+                        showMessage("Open the LearnHarness dock from the right sidebar first.", 3000, "info");
+                    }
+                });
             },
         });
 
@@ -395,11 +428,13 @@ export default class LearnHarnessPlugin extends Plugin {
             icon: "iconLearnHarness",
             label: "Insert Block in LearnHarness Chat",
             click: () => {
-                if (this.sidebarView) {
-                    void this.sidebarView.insertBlockIntoInput(blockIds[0]!);
-                } else {
-                    showMessage("Open the LearnHarness dock from the right sidebar first.", 3000, "info");
-                }
+                void this.ensureSidebarOpen().then((view) => {
+                    if (view) {
+                        void view.insertBlockIntoInput(blockIds[0]!);
+                    } else {
+                        showMessage("Open the LearnHarness dock from the right sidebar first.", 3000, "info");
+                    }
+                });
             },
         });
     }
