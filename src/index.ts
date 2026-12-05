@@ -91,8 +91,33 @@ export default class LearnHarnessPlugin extends Plugin {
 
     private openSiyuanAiSettings(): void {
         try {
-            openSetting(this.app);
-            showMessage("Open the AI tab in SiYuan Settings to manage LLM providers and models.", 3500, "info");
+            this.setting?.dialog?.destroy();
+        } catch {
+            // ignore
+        }
+        try {
+            const dialog = openSetting(this.app);
+            const focusAiTab = (): boolean => {
+                const root: ParentNode = dialog?.element ?? document;
+                const aiTab = root.querySelector(
+                    '.b3-tab-bar li[data-name="ai"], li[data-name="ai"]',
+                ) as HTMLElement | null;
+                if (aiTab) {
+                    aiTab.click();
+                    aiTab.scrollIntoView({ block: "nearest" });
+                    return true;
+                }
+                return false;
+            };
+            if (!focusAiTab()) {
+                requestAnimationFrame(() => {
+                    if (!focusAiTab()) {
+                        setTimeout(() => {
+                            focusAiTab();
+                        }, 80);
+                    }
+                });
+            }
         } catch {
             showMessage("Open SiYuan Settings → AI to manage LLM providers and models.", 3500, "info");
         }
@@ -186,6 +211,7 @@ export default class LearnHarnessPlugin extends Plugin {
         let quizzingMechanic: "quiz" | "explain" = "quiz";
         let proactiveSiyuanNoteSearch = true;
         let autoExtractGraph = true;
+        let teachInManglish = false;
         let sttModel = "oido_v2a";
 
         const container = document.createElement("div");
@@ -196,6 +222,7 @@ export default class LearnHarnessPlugin extends Plugin {
             quizzingMechanic = current.quizzingMechanic || "quiz";
             proactiveSiyuanNoteSearch = current.proactiveSiyuanNoteSearch;
             autoExtractGraph = current.autoExtractGraph;
+            teachInManglish = Boolean(current.teachInManglish);
             sttModel = current.sttModel === "oido_v2b" ? "oido_v2b" : "oido_v2a";
         };
 
@@ -250,6 +277,16 @@ export default class LearnHarnessPlugin extends Plugin {
 
                     <div class="lh-pref-row">
                         <div class="lh-pref-row__info">
+                            <div class="lh-pref-row__title">Teach in Manglish</div>
+                            <div class="lh-pref-row__desc">Explain concepts, quizzes, and side-notes in conversational Malayalam written in English letters (keeping technical terms and math in English).</div>
+                        </div>
+                        <input type="checkbox" class="b3-switch" id="lh-pref-manglish" ${
+                            teachInManglish ? "checked" : ""
+                        } />
+                    </div>
+
+                    <div class="lh-pref-row">
+                        <div class="lh-pref-row__info">
                             <div class="lh-pref-row__title">Local Voice Model (Oído WASM)</div>
                             <div class="lh-pref-row__desc">Bundled 100% offline streaming Conformer-CTC model from lokutor-ai/oido (no download required).</div>
                         </div>
@@ -262,19 +299,28 @@ export default class LearnHarnessPlugin extends Plugin {
             `;
         };
 
-        const syncInputsToMemory = () => {
+        const syncAndSave = () => {
             const mech = container.querySelector("#lh-pref-mechanic") as HTMLSelectElement | null;
             if (mech) quizzingMechanic = mech.value === "explain" ? "explain" : "quiz";
             const pro = container.querySelector("#lh-pref-proactive") as HTMLInputElement | null;
             if (pro) proactiveSiyuanNoteSearch = pro.checked;
             const ext = container.querySelector("#lh-pref-extract") as HTMLInputElement | null;
             if (ext) autoExtractGraph = ext.checked;
+            const mg = container.querySelector("#lh-pref-manglish") as HTMLInputElement | null;
+            if (mg) teachInManglish = mg.checked;
             const sttSel = container.querySelector("#lh-pref-stt") as HTMLSelectElement | null;
             if (sttSel) sttModel = sttSel.value;
+
+            this.stores.settingsStore.save({
+                quizzingMechanic,
+                proactiveSiyuanNoteSearch,
+                autoExtractGraph,
+                teachInManglish,
+                sttModel,
+            });
         };
 
-        container.addEventListener("input", () => syncInputsToMemory());
-        container.addEventListener("change", () => syncInputsToMemory());
+        container.addEventListener("change", () => syncAndSave());
         container.addEventListener("click", (e) => {
             const btn = (e.target as HTMLElement).closest("button") as HTMLButtonElement | null;
             if (!btn) return;
@@ -285,17 +331,7 @@ export default class LearnHarnessPlugin extends Plugin {
 
         this.setting = new Setting({
             width: "600px",
-            height: "440px",
-            confirmCallback: () => {
-                syncInputsToMemory();
-                this.stores.settingsStore.save({
-                    quizzingMechanic,
-                    proactiveSiyuanNoteSearch,
-                    autoExtractGraph,
-                    sttModel,
-                });
-                showMessage("LearnHarness settings saved", 2500, "info");
-            },
+            height: "460px",
         });
 
         this.setting.addItem({

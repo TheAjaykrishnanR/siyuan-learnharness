@@ -42,6 +42,7 @@ import {
     buildPracticeSystemPrompt,
     buildProberSystemPrompt,
     buildTeacherSystemPrompt,
+    MANGLISH_TEACHING_DOCTRINE,
 } from "./prompts";
 import {
     createPracticeToolSet,
@@ -289,9 +290,12 @@ export class SessionRunner {
         try {
             const settings = this.deps.settingsStore.get();
             const config = resolveModelConfig(settings, record.settings);
+            const sideNoteSystemPrompt = settings.teachInManglish
+                ? `${SIDENOTE_SYSTEM_PROMPT}\n\n${MANGLISH_TEACHING_DOCTRINE}`
+                : SIDENOTE_SYSTEM_PROMPT;
             const replyMsg = await streamModelStep({
                 config,
-                systemPrompt: SIDENOTE_SYSTEM_PROMPT,
+                systemPrompt: sideNoteSystemPrompt,
                 messages: wireHistory,
                 tools: {},
                 callbacks: {
@@ -539,6 +543,7 @@ export class SessionRunner {
         const settings = this.deps.settingsStore.get();
         const mechanic = record.settings?.quizzingMechanic ?? settings.quizzingMechanic;
         const proactiveNotes = settings.proactiveSiyuanNoteSearch;
+        const manglish = Boolean(settings.teachInManglish);
         const graphDeps: GraphDeps = {
             chatStore: this.deps.chatStore,
             graphStore: this.deps.graphStore,
@@ -546,7 +551,7 @@ export class SessionRunner {
 
         if (record.kind === "practice") {
             return {
-                systemPrompt: buildPracticeSystemPrompt({ proactiveNotes }),
+                systemPrompt: buildPracticeSystemPrompt({ proactiveNotes, manglish }),
                 tools: createPracticeToolSet({
                     chatId: record.id,
                     chatStore: this.deps.chatStore,
@@ -576,7 +581,7 @@ export class SessionRunner {
                 ...(settings.graphToolsEnabled ? proberGraphTools(graphDeps) : {}),
             });
             return {
-                systemPrompt: buildProberSystemPrompt({ proactiveNotes, mechanic }),
+                systemPrompt: buildProberSystemPrompt({ proactiveNotes, mechanic, manglish }),
                 tools,
             };
         }
@@ -594,7 +599,7 @@ export class SessionRunner {
             ...(settings.graphToolsEnabled ? proberGraphTools(graphDeps) : {}),
         });
         return {
-            systemPrompt: buildTeacherSystemPrompt({ proactiveNotes, mechanic }),
+            systemPrompt: buildTeacherSystemPrompt({ proactiveNotes, mechanic, manglish }),
             tools,
         };
     }

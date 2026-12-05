@@ -286,6 +286,10 @@ export class SiYuanHarnessStores {
                         typeof r.autoExtractGraph === "boolean"
                             ? r.autoExtractGraph
                             : DEFAULT_PLUGIN_SETTINGS.autoExtractGraph,
+                    teachInManglish:
+                        typeof r.teachInManglish === "boolean"
+                            ? r.teachInManglish
+                            : DEFAULT_PLUGIN_SETTINGS.teachInManglish,
                     sttModel: typeof r.sttModel === "string" ? r.sttModel : DEFAULT_PLUGIN_SETTINGS.sttModel,
                 };
             }

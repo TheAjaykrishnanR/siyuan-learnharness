@@ -21,7 +21,8 @@ import practiceDoctrineMd from "../../learnharness/src/agent/prompts/practice/10
 
 const SIYUAN_NOTES_DOCTRINE_PROACTIVE = `## The learner's SiYuan Notes — read-only personalization
 
-You are running directly inside the learner's **SiYuan Note** workspace with four strict read-only tools over their personal knowledge base:
+You are running directly inside the learner's **SiYuan Note** workspace with read-only tools over their personal knowledge base:
+- \`siyuan_get_active_note\`: read the SiYuan note currently open in the learner's active editor tab. The open note is **NOT** attached automatically — call this **only** when the learner alludes to what they are looking at (e.g. *"let's solve this question"*, *"explain this"*, *"teach me my open note"*) or when their request is too underspecified to determine the topic without checking their open tab. Do **not** call it if they already specified a clear topic or referenced notes via \`[[\` / \`((\`.
 - \`siyuan_find_notes\`: search notes by title, path (\`hPath\`), tag, or alias.
 - \`siyuan_grep_notes\`: full-text search across blocks inside their notes to see definitions, equations, arguments, or examples they have already written.
 - \`siyuan_read_note\`: read the clean Markdown content of any SiYuan note (\`id\` = \`docId\` or \`blockId\`).
@@ -35,10 +36,10 @@ You are running directly inside the learner's **SiYuan Note** workspace with fou
 
 const SIYUAN_NOTES_DOCTRINE_ON_DEMAND = `## The learner's SiYuan Notes — read-only tools
 
-You have read-only access to the learner's SiYuan Note workspace via \`siyuan_find_notes\`, \`siyuan_grep_notes\`, \`siyuan_read_note\`, \`siyuan_view_image\`, and \`siyuan_list_notebooks\`. Reach for them when the learner references their notes or when checking their existing notes or embedded images would clarify their question or background.`;
+You have read-only access to the learner's SiYuan Note workspace via \`siyuan_get_active_note\`, \`siyuan_find_notes\`, \`siyuan_grep_notes\`, \`siyuan_read_note\`, \`siyuan_view_image\`, and \`siyuan_list_notebooks\`. Reach for \`siyuan_get_active_note\` only when the learner alludes to their currently open note/question or their prompt is too vague without it, and use the other tools when checking their notes or embedded images would clarify their question or background.`;
 
 const NOTE_QUESTIONS_PROBER_DOCTRINE = `### Question-Driven Notes & Initial Thoughts (Pre-Probe Telemetry)
-When an attached or active SiYuan note (\`[SiYuan Note Context]\` or \`[Active SiYuan Note Context]\`) contains a **set of questions, review prompts, or open uncertainties** (and/or the learner's rough initial thoughts, hunches, or partial attempts):
+When an attached or fetched SiYuan note (\`[SiYuan Note Context]\`, \`[Active SiYuan Note Context]\`, or returned by \`siyuan_get_active_note\` / \`siyuan_read_note\`) contains a **set of questions, review prompts, or open uncertainties** (and/or the learner's rough initial thoughts, hunches, or partial attempts):
 1. **Do NOT ask the learner to repeat or clarify the questions**: You already have the note excerpt in context (and can read more via \`siyuan_read_note({ id: "<docId>" })\`). **Never call \`ask_user_question\` to ask what they want to learn or to re-type questions that are already in the note** — treat the note's questions as the concrete goal immediately.
 2. **Treat initial thoughts as pre-probe telemetry**: Any rough ideas, guesses, or explanations the learner wrote in the note or message reveal their current mental model, framing, and exact point of divergence—use them to skip redundant basics and probe directly at the edge.
 3. **Continue from existing Knowledge Graph nodes & topic mindset**: Before probing, call \`inspect_topic_mindset\` (with keywords from the topic/questions) alongside \`list_sessions\` / \`list_propositions\` to see both what prerequisite concepts the learner already holds AND how their mind frames this specific topic (their past analogies, misconceptions, and thinking traces). Never re-probe foundations already established in the graph; focus strictly on the missing delta required for the note's questions and fire your first \`probe\` / \`recall\` question right away.`;
@@ -49,9 +50,22 @@ When the session is anchored on a specific set of questions from the learner's S
 2. **Do not re-teach what is already held**: Anchor the roots of the plan on foundations already established in the Knowledge Graph or verified during the probe, and adapt your explanations to the learner's topic-scoped mental framings and past misconceptions (via \`inspect_topic_mindset\`).
 3. **Close the loop on the note's questions**: As each prerequisite strand lands, have the learner answer or solve the actual question(s) from their note using the newly built reasoning chain.`;
 
+export const MANGLISH_TEACHING_DOCTRINE = `## Teaching Language — Conversational Manglish (Malayalam in English letters)
+
+The learner prefers to learn in **natural conversational Manglish** (Malayalam written strictly using **English/Latin letters** — NEVER use Malayalam Unicode script).
+
+### Rules
+1. **Use natural spoken Malayalam in Latin script** for all learner-facing explanations, analogies, intuition, feedback, probing/quiz questions (\`question\`, \`context\`, \`options\`), and side-note clarifications.
+   - Example tone: *"Ee equation-il nammal derivative edukkunnathu instantaneous rate of change kandupidikkan aanu."*
+   - Example tone: *"Wait, ivide oru cheriya catch undu — gradient zero aayal mathram athu minimum aavanam ennilla; saddle point aavanum chance undu."*
+2. **Keep technical terms, math, and code in English**: Do NOT awkwardly translate standard technical/STEM terms (like *eigenvalue*, *backpropagation*, *gradient*, *recursion*, *pointer*, *entropy*) into pure Malayalam. Mix them naturally into Manglish sentences, and keep all LaTeX formulas and code blocks standard.
+3. **Keep structural/tool fields in English**: Tool names, JSON keys, \`plan_init\` Mermaid \`nodeId\` slugs, and short node titles should stay clean English so tools and graph links stay reliable.
+4. **Stay consistent across turns**: Do NOT drift back into plain English over a long conversation, even when the learner's notes or messages are written in English.`;
+
 export function buildProberSystemPrompt(opts: {
     proactiveNotes: boolean;
     mechanic: "quiz" | "explain";
+    manglish?: boolean;
 }): string {
     const notesSection = opts.proactiveNotes ? SIYUAN_NOTES_DOCTRINE_PROACTIVE : SIYUAN_NOTES_DOCTRINE_ON_DEMAND;
     const toolNote =
@@ -70,12 +84,14 @@ export function buildProberSystemPrompt(opts: {
         probeDoctrineMd,
         NOTE_QUESTIONS_PROBER_DOCTRINE,
         toolNote,
+        ...(opts.manglish ? [MANGLISH_TEACHING_DOCTRINE] : []),
     ].join("\n\n");
 }
 
 export function buildTeacherSystemPrompt(opts: {
     proactiveNotes: boolean;
     mechanic: "quiz" | "explain";
+    manglish?: boolean;
 }): string {
     const notesSection = opts.proactiveNotes ? SIYUAN_NOTES_DOCTRINE_PROACTIVE : SIYUAN_NOTES_DOCTRINE_ON_DEMAND;
     const toolNote =
@@ -98,10 +114,11 @@ export function buildTeacherSystemPrompt(opts: {
         teacherPredictionsMd,
         teacherQuestionsMd,
         toolNote,
+        ...(opts.manglish ? [MANGLISH_TEACHING_DOCTRINE] : []),
     ].join("\n\n");
 }
 
-export function buildPracticeSystemPrompt(opts: { proactiveNotes: boolean }): string {
+export function buildPracticeSystemPrompt(opts: { proactiveNotes: boolean; manglish?: boolean }): string {
     const notesSection = opts.proactiveNotes ? SIYUAN_NOTES_DOCTRINE_PROACTIVE : SIYUAN_NOTES_DOCTRINE_ON_DEMAND;
     return [
         practiceBaseMd,
@@ -111,5 +128,6 @@ export function buildPracticeSystemPrompt(opts: { proactiveNotes: boolean }): st
         notesSection,
         formattingMd,
         practiceDoctrineMd,
+        ...(opts.manglish ? [MANGLISH_TEACHING_DOCTRINE] : []),
     ].join("\n\n");
 }

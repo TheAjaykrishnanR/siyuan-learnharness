@@ -37,6 +37,7 @@ import {
 import { getSiyuanAiProviders, resolveModelConfig } from "./agent/llm-client";
 import {
     extractAssetImagePaths,
+    getActiveSiyuanDocId,
     getBlockById,
     readNoteMarkdown,
     readSiyuanImages,
@@ -420,7 +421,7 @@ export class SidebarView {
             },
             onOpenSettings: () => (this.callbacks.onOpenSiyuanAiSettings ?? this.callbacks.onOpenSettings)(),
             onAttachActiveNote: () => {
-                const docId = this.getActiveSiyuanDocId();
+                const docId = getActiveSiyuanDocId();
                 if (!docId) {
                     showMessage("Open a SiYuan note first to insert it.", 2500, "info");
                     return;
@@ -1222,13 +1223,6 @@ export class SidebarView {
         this.blockInput?.refreshPills();
     }
 
-    private getActiveSiyuanDocId(): string | null {
-        const activeTitle = document.querySelector(
-            ".layout__wnd--active .protyle:not(.fn__none) .protyle-title, .layout__center .protyle:not(.fn__none) .protyle-title",
-        ) as HTMLElement | null;
-        return activeTitle?.dataset?.nodeId ?? null;
-    }
-
     private async attachSiyuanContextForId(chat: ChatRecord, blockId: string, passive = false): Promise<boolean> {
         let title = blockId;
         let hPath = blockId;
@@ -1282,23 +1276,14 @@ export class SidebarView {
 
         let attachedAny = false;
 
-        // If the user referenced any SiYuan blocks inside the mini Protyle editor,
+        // If the user explicitly referenced any SiYuan blocks inside the mini Protyle editor (via [[ / (( or Attach),
         // attach their read-only content so the Prober / Teacher knows the exact block contents.
+        // Active open tabs are NOT auto-attached; the agent can call `siyuan_get_active_note` on demand if needed.
         if (payload.referencedBlockIds.length > 0) {
             for (const blockId of payload.referencedBlockIds) {
                 if (await this.attachSiyuanContextForId(chat, blockId, false)) {
                     attachedAny = true;
                 }
-            }
-        } else if (
-            chat.messages.length === 0 &&
-            !chat.messages.some((m) => m.role === "custom" && m.customType === "siyuan-note-context")
-        ) {
-            // Passive active-note awareness on the first turn of a fresh session:
-            // automatically expose the currently open SiYuan note so the user can refer to it naturally.
-            const activeDocId = this.getActiveSiyuanDocId();
-            if (activeDocId) {
-                attachedAny = await this.attachSiyuanContextForId(chat, activeDocId, true);
             }
         }
 

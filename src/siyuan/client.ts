@@ -393,3 +393,12 @@ export async function readSiyuanImages(
     return out;
 }
 
+/** Return the SiYuan document ID of the currently focused/open editor tab, or null if none. */
+export function getActiveSiyuanDocId(): string | null {
+    if (typeof document === "undefined") return null;
+    const activeTitle = document.querySelector(
+        ".layout__wnd--active .protyle:not(.fn__none) .protyle-title, .layout__center .protyle:not(.fn__none) .protyle-title",
+    ) as HTMLElement | null;
+    return activeTitle?.dataset?.nodeId ?? null;
+}
+

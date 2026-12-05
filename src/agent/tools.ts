@@ -39,6 +39,7 @@ import {
 import { Type, validateSchema, type TSchema } from "../core/schema";
 import {
     findNotes,
+    getActiveSiyuanDocId,
     grepNotes,
     listDocsByPath,
     listNotebooks,
@@ -265,6 +266,53 @@ export function siyuanNoteTools(): Record<string, AgentToolDefinition> {
                     };
                 } catch (err: any) {
                     return { text: `Error reading SiYuan note: ${err?.message ?? String(err)}`, isError: true };
+                }
+            },
+        },
+
+        siyuan_get_active_note: {
+            name: "siyuan_get_active_note",
+            description:
+                "Read-only tool to read the SiYuan note currently open in the learner's active editor tab. Call this ONLY when the learner alludes to what they are currently looking at (e.g. 'let's solve this question', 'explain this', 'quiz me on my open note') or when their request is too underspecified to know the topic without checking the open tab. Do NOT call this if the learner already specified a clear topic or explicitly referenced notes with [[ / ((.",
+            parameters: Type.Object({
+                offset: Type.Optional(
+                    Type.Number({
+                        description: "1-based line number to start reading from (default 1).",
+                    }),
+                ),
+                limit: Type.Optional(
+                    Type.Number({
+                        description: "Maximum number of lines to read (default 200).",
+                    }),
+                ),
+            }),
+            execute: async (_id, args) => {
+                try {
+                    const activeDocId = getActiveSiyuanDocId();
+                    if (!activeDocId) {
+                        return {
+                            text: "No SiYuan note is currently open in the active editor tab.",
+                            isError: true,
+                        };
+                    }
+                    const exported = await readNoteMarkdown(activeDocId);
+                    const allLines = exported.content.split(/\r?\n/);
+                    const total = allLines.length;
+                    const startLine = Math.max(1, typeof args.offset === "number" ? Math.floor(args.offset) : 1);
+                    const maxLines = Math.max(1, Math.min(500, typeof args.limit === "number" ? Math.floor(args.limit) : 200));
+                    const slice = allLines.slice(startLine - 1, startLine - 1 + maxLines);
+                    const numbered = slice.map((line, i) => `${startLine + i}: ${line}`).join("\n");
+                    const endLine = startLine + slice.length - 1;
+                    const footer =
+                        endLine < total
+                            ? `\n\n[Showing lines ${startLine}-${endLine} of ${total} from active note "${exported.hPath}". Pass offset=${endLine + 1} to read more.]`
+                            : `\n\n[End of active note "${exported.hPath}" (${total} lines total).]`;
+                    return {
+                        text: `# Active SiYuan Note: ${exported.hPath} (id: ${exported.id})\n\n${numbered}${footer}`,
+                        details: { id: exported.id, hPath: exported.hPath, totalLines: total },
+                    };
+                } catch (err: any) {
+                    return { text: `Error reading active SiYuan note: ${err?.message ?? String(err)}`, isError: true };
                 }
             },
         },
