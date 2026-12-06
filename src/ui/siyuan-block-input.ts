@@ -56,6 +56,7 @@ export interface SiYuanBlockInputOptions {
     onToggleMode?: () => void;
     onCycleModel?: () => void;
     onToggleMechanic?: () => void;
+    onToggleSideAgent?: () => void;
     onAttachActiveNote?: () => void;
     onSubmit: (payload: {
         displayMarkdown: string;
@@ -96,6 +97,7 @@ const MIC_ICON_SVG = createElement(Mic, svgOpts(15)).outerHTML;
 const CHEVRON_DOWN_SVG = createElement(ChevronDown, svgOpts(12)).outerHTML;
 const CHECK_SVG = createElement(Check, svgOpts(13)).outerHTML;
 const SETTINGS_SVG = createElement(Settings, svgOpts(13)).outerHTML;
+const SIDE_AGENT_SVG = `<svg viewBox="0 0 24 24" width="15" height="15" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" style="fill: none !important; stroke: currentColor !important;"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/><path d="M9.09 9a3 3 0 0 1 5.83 1c0 2-3 3-3 3"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>`;
 
 export class SiYuanBlockInput {
     private container: HTMLElement;
@@ -115,6 +117,7 @@ export class SiYuanBlockInput {
     private modelBtnEl!: HTMLButtonElement;
     private modelPillTextEl!: HTMLElement;
     private mechanicBtnEl!: HTMLButtonElement;
+    private sideAgentBtnEl!: HTMLButtonElement;
     private modelMenuEl!: HTMLElement;
     private micBtnEl!: HTMLButtonElement;
     private voiceBarEl!: HTMLElement;
@@ -205,6 +208,9 @@ export class SiYuanBlockInput {
                     <button class="lh-composer-icon-btn lh-mechanic-btn" type="button" data-composer-action="toggle-mechanic" title="Quizzing: ${escapeHtml(pills.mechanicLabel)} (click to toggle)">
                         ${QUIZ_ICON_SVG}
                     </button>
+                    <button class="lh-composer-icon-btn lh-side-agent-btn" type="button" data-composer-action="toggle-side-agent" title="Side Agent — ask about current state or clarify a question">
+                        ${SIDE_AGENT_SVG}
+                    </button>
                 </div>
                 <div class="lh-composer-card__right">
                     <button class="lh-model-trigger" type="button" data-composer-action="cycle-model" title="Choose model">
@@ -232,6 +238,7 @@ export class SiYuanBlockInput {
         this.voiceStatusEl = this.cardEl.querySelector(".lh-voice-status") as HTMLElement;
         this.modeBtnEl = this.cardEl.querySelector(".lh-mode-btn") as HTMLButtonElement;
         this.mechanicBtnEl = this.cardEl.querySelector(".lh-mechanic-btn") as HTMLButtonElement;
+        this.sideAgentBtnEl = this.cardEl.querySelector(".lh-side-agent-btn") as HTMLButtonElement;
         this.modelBtnEl = this.cardEl.querySelector(".lh-model-trigger") as HTMLButtonElement;
         this.modelPillTextEl = this.cardEl.querySelector(".lh-pill-model-text") as HTMLElement;
         this.actionBtnEl = this.cardEl.querySelector(".lh-send-plane-btn") as HTMLButtonElement;
@@ -517,6 +524,13 @@ export class SiYuanBlockInput {
         const editable =
             (wysiwygEl?.querySelector('[contenteditable="true"]') as HTMLElement | null) ?? wysiwygEl;
         editable?.focus();
+    }
+
+    public setSideAgentState(open: boolean, hasMessages: boolean, busy = false): void {
+        if (!this.sideAgentBtnEl) return;
+        this.sideAgentBtnEl.classList.toggle("lh-side-agent-btn--open", open);
+        this.sideAgentBtnEl.classList.toggle("lh-side-agent-btn--has-msgs", hasMessages && !open);
+        this.sideAgentBtnEl.classList.toggle("lh-side-agent-btn--busy", busy);
     }
 
     public setBusy(busy: boolean, hasPendingQuestion = false): void {
@@ -1039,6 +1053,9 @@ export class SiYuanBlockInput {
                 this.closeModelMenu();
                 this.opts.onToggleMechanic?.();
                 this.refreshPills();
+            } else if (act === "toggle-side-agent") {
+                this.closeModelMenu();
+                this.opts.onToggleSideAgent?.();
             }
         });
 

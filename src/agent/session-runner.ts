@@ -77,6 +77,19 @@ export interface SideNoteStreamState {
     error: string | null;
 }
 
+export interface SideAgentEntry {
+    role: "user" | "assistant";
+    text: string;
+    timestamp: number;
+}
+
+export interface SideAgentState {
+    entries: SideAgentEntry[];
+    busy: boolean;
+    streamingText: string;
+    error: string | null;
+}
+
 const SIDENOTE_SYSTEM_PROMPT = `You are a concise, clear tutor answering an inline side-note clarification for a learner reading a lesson.
 Rules:
 - Focus strictly on the quoted statement/equation and the learner's specific confusion (breaking it down, showing how it follows from the previous step, explaining its relevance to the goal, or giving a concrete example/intuition).
@@ -92,6 +105,9 @@ export class SessionRunner {
     private sideNoteControllers = new Map<string, AbortController>();
     private sideNoteStreams = new Map<string, SideNoteStreamState>();
     private sideNoteListeners = new Set<(chatId: string, threadId: string) => void>();
+    private sideAgentControllers = new Map<string, AbortController>();
+    private sideAgentStates = new Map<string, SideAgentState>();
+    private sideAgentListeners = new Set<(chatId: string) => void>();
     private extractingChats = new Set<string>();
 
     constructor(deps: SessionRunnerDeps) {
@@ -106,6 +122,274 @@ export class SessionRunner {
     public subscribeSideNote(fn: (chatId: string, threadId: string) => void): () => void {
         this.sideNoteListeners.add(fn);
         return () => this.sideNoteListeners.delete(fn);
+    }
+
+    public subscribeSideAgent(fn: (chatId: string) => void): () => void {
+        this.sideAgentListeners.add(fn);
+        return () => this.sideAgentListeners.delete(fn);
+    }
+
+    public getSideAgentState(chatId: string): SideAgentState {
+        return (
+            this.sideAgentStates.get(chatId) ?? {
+                entries: [],
+                busy: false,
+                streamingText: "",
+                error: null,
+            }
+        );
+    }
+
+    private emitSideAgent(chatId: string): void {
+        for (const fn of this.sideAgentListeners) fn(chatId);
+    }
+
+    public abortSideAgent(chatId: string): void {
+        const ctrl = this.sideAgentControllers.get(chatId);
+        if (ctrl) {
+            ctrl.abort();
+            this.sideAgentControllers.delete(chatId);
+        }
+        const cur = this.sideAgentStates.get(chatId);
+        if (cur && cur.busy) {
+            this.sideAgentStates.set(chatId, { ...cur, busy: false, streamingText: "" });
+            this.emitSideAgent(chatId);
+        }
+    }
+
+    public clearSideAgent(chatId: string): void {
+        this.abortSideAgent(chatId);
+        this.sideAgentStates.delete(chatId);
+        this.emitSideAgent(chatId);
+    }
+
+    private buildSideAgentSystemPrompt(chatId: string): string {
+        const record = this.deps.chatStore.getChat(chatId);
+        const mainState = this.getState(chatId);
+        const settings = this.deps.settingsStore.get();
+
+        const parts: string[] = [
+            `You are the **Side Agent** inside LearnHarness — a fast, read-only companion assistant sitting alongside the main tutoring session.`,
+            `Your job is to answer the learner's quick side questions about:`,
+            `- What the main agent is currently doing, which tool it is running, or why a step might be taking long`,
+            `- Clarifying notation, terms, or intent of an active Question Card or any earlier message in the main session`,
+            `- Quick tangential conceptual doubts without cluttering or altering the main tutoring conversation`,
+            ``,
+            `Rules:`,
+            `- Keep answers concise, clear, and scannable (usually 2–6 sentences or a brief derivation).`,
+            `- Use clean LaTeX: \`$...$\` for inline math and \`$$...$$\` for display equations.`,
+            `- If a Question Card is currently active, clarify terminology, symbols, or what the question is asking, but **do NOT reveal or spoil the final answer** unless the learner explicitly asks for a hint or the answer.`,
+            `- You are strictly read-only — never pretend to modify the plan or submit answers.`,
+        ];
+
+        // 1. Live main agent runtime state
+        const runtimeLines: string[] = [
+            `- Main agent busy: ${mainState.busy ? "YES" : "NO"}`,
+            `- Active tool / status: ${mainState.activeToolStatus || "(none)"}`,
+        ];
+        if (mainState.error) {
+            runtimeLines.push(`- Last error: ${mainState.error}`);
+        }
+        if (mainState.streamingMessage) {
+            const thinking = mainState.streamingMessage.content
+                .filter((b) => b.type === "thinking")
+                .map((b) => (b.type === "thinking" ? b.thinking : ""))
+                .join("\n")
+                .trim();
+            const text = mainState.streamingMessage.content
+                .filter((b) => b.type === "text")
+                .map((b) => (b.type === "text" ? b.text : ""))
+                .join("\n")
+                .trim();
+            if (thinking) {
+                runtimeLines.push(`- Main agent live reasoning (tail): ${thinking.slice(-600)}`);
+            }
+            if (text) {
+                runtimeLines.push(`- Main agent live partial output (tail): ${text.slice(-600)}`);
+            }
+        }
+        parts.push(`\n## Live Main Agent Runtime State\n${runtimeLines.join("\n")}`);
+
+        if (record) {
+            const phase =
+                record.kind === "practice"
+                    ? "Practice"
+                    : hasProbeDone(record.messages)
+                      ? "Teacher"
+                      : "Prober";
+            const metaLines: string[] = [
+                `- Session title: ${record.title}`,
+                `- Phase: ${phase}`,
+                `- Total messages in main chat: ${record.messages.length}`,
+            ];
+            if (record.tree && record.tree.nodes.length > 0) {
+                metaLines.push(
+                    `- Plan nodes: ${record.tree.nodes.map((n) => `${n.id} (${n.title})`).join(", ")}`,
+                );
+            }
+            parts.push(`\n## Main Session Overview\n${metaLines.join("\n")}`);
+
+            // Active Question Card
+            const pendingQ = danglingQuestionOf(record.messages);
+            if (pendingQ) {
+                const qd = buildQuestionDataFromToolCall(pendingQ.toolCallId, pendingQ.tool, pendingQ.input);
+                const qLines = [`- Tool: ${pendingQ.tool}`, `- Question: ${qd.question}`];
+                if (qd.context) qLines.push(`- Context: ${qd.context}`);
+                if (qd.options.length > 0) {
+                    qLines.push(
+                        `- Options:\n${qd.options.map((o, i) => `  ${i + 1}. ${o.label}`).join("\n")}`,
+                    );
+                }
+                parts.push(`\n## Currently Active Question Card\n${qLines.join("\n")}`);
+            }
+
+            // Active Practice Problem
+            const activeProb = record.kind === "practice" ? activeProblemOf(record.messages) : null;
+            if (activeProb) {
+                const stmt = String(activeProb.input?.statement ?? "");
+                if (stmt) {
+                    parts.push(`\n## Currently Active Practice Problem\n${stmt.slice(0, 1500)}`);
+                }
+            }
+
+            // Recent main transcript (compact tail of last 12 messages)
+            const tail = record.messages.slice(-12);
+            const transcriptLines: string[] = [];
+            for (const m of tail) {
+                if (m.role === "user") {
+                    transcriptLines.push(`LEARNER: ${m.content.slice(0, 600)}`);
+                } else if (m.role === "assistant") {
+                    const txt = m.content
+                        .filter((b) => b.type === "text")
+                        .map((b) => (b.type === "text" ? b.text : ""))
+                        .join("\n")
+                        .trim();
+                    const calls = m.content
+                        .filter((b) => b.type === "toolCall")
+                        .map((b) => (b.type === "toolCall" ? b.name : ""));
+                    const summary = [
+                        txt ? txt.slice(0, 800) : "",
+                        calls.length > 0 ? `[tools: ${calls.join(", ")}]` : "",
+                    ]
+                        .filter(Boolean)
+                        .join(" ");
+                    if (summary) transcriptLines.push(`MAIN AGENT: ${summary}`);
+                } else if (m.role === "toolResult") {
+                    const resText = m.content.map((c) => c.text).join(" ").slice(0, 300);
+                    transcriptLines.push(`TOOL RESULT (${m.toolName}): ${resText}`);
+                } else if (m.role === "custom" && m.customType === "siyuan-note-context") {
+                    transcriptLines.push(`ATTACHED NOTE: ${m.content.slice(0, 500)}`);
+                }
+            }
+            if (transcriptLines.length > 0) {
+                parts.push(`\n## Recent Main Session Transcript\n${transcriptLines.join("\n")}`);
+            }
+        }
+
+        if (settings.teachInManglish) {
+            parts.push(`\n${MANGLISH_TEACHING_DOCTRINE}`);
+        }
+
+        return parts.join("\n");
+    }
+
+    /** Send a question to the independent read-only Side Agent without touching the main chat. */
+    public async askSideAgent(chatId: string, question: string): Promise<void> {
+        const trimmed = question.trim();
+        if (!trimmed) return;
+
+        this.abortSideAgent(chatId);
+        const cur = this.getSideAgentState(chatId);
+        const entries: SideAgentEntry[] = [
+            ...cur.entries,
+            { role: "user", text: trimmed, timestamp: Date.now() },
+        ];
+
+        const ctrl = new AbortController();
+        this.sideAgentControllers.set(chatId, ctrl);
+        this.sideAgentStates.set(chatId, {
+            entries,
+            busy: true,
+            streamingText: "",
+            error: null,
+        });
+        this.emitSideAgent(chatId);
+
+        const wireHistory: LhMessage[] = entries.map((e) =>
+            e.role === "user"
+                ? { id: newMessageId(), role: "user", content: e.text, timestamp: e.timestamp }
+                : {
+                      id: newMessageId(),
+                      role: "assistant",
+                      content: [{ type: "text", text: e.text }],
+                      timestamp: e.timestamp,
+                  },
+        );
+
+        try {
+            const settings = this.deps.settingsStore.get();
+            const record = this.deps.chatStore.getChat(chatId);
+            const config = resolveModelConfig(settings, record?.settings);
+            const systemPrompt = this.buildSideAgentSystemPrompt(chatId);
+
+            const replyMsg = await streamModelStep({
+                config,
+                systemPrompt,
+                messages: wireHistory,
+                tools: {},
+                callbacks: {
+                    signal: ctrl.signal,
+                    onPartialUpdate: (partial) => {
+                        if (ctrl.signal.aborted) return;
+                        const text = partial.content
+                            .filter((b) => b.type === "text")
+                            .map((b) => (b.type === "text" ? b.text : ""))
+                            .join("");
+                        const latest = this.getSideAgentState(chatId);
+                        this.sideAgentStates.set(chatId, {
+                            ...latest,
+                            busy: true,
+                            streamingText: text,
+                            error: null,
+                        });
+                        this.emitSideAgent(chatId);
+                    },
+                },
+            });
+
+            if (ctrl.signal.aborted) return;
+
+            const finalText = replyMsg.content
+                .filter((b) => b.type === "text")
+                .map((b) => (b.type === "text" ? b.text : ""))
+                .join("\n\n")
+                .trim();
+
+            const latest = this.getSideAgentState(chatId);
+            this.sideAgentStates.set(chatId, {
+                entries: finalText
+                    ? [...latest.entries, { role: "assistant", text: finalText, timestamp: Date.now() }]
+                    : latest.entries,
+                busy: false,
+                streamingText: "",
+                error: null,
+            });
+            this.emitSideAgent(chatId);
+        } catch (err: any) {
+            if (ctrl.signal.aborted || err?.name === "AbortError") return;
+            const latest = this.getSideAgentState(chatId);
+            this.sideAgentStates.set(chatId, {
+                ...latest,
+                busy: false,
+                streamingText: "",
+                error: err?.message ?? String(err),
+            });
+            this.emitSideAgent(chatId);
+        } finally {
+            if (this.sideAgentControllers.get(chatId) === ctrl) {
+                this.sideAgentControllers.delete(chatId);
+            }
+        }
     }
 
     public getSideNoteStream(threadId: string): SideNoteStreamState | null {

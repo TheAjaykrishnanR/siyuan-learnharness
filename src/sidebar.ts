@@ -144,6 +144,13 @@ export class SidebarView {
     private streamingSlotEl!: HTMLElement;
     private questionSlotEl!: HTMLElement;
     private blockInputContainerEl!: HTMLElement;
+    private sideAgentPopoverEl!: HTMLElement;
+    private sideAgentMsgsEl!: HTMLElement;
+    private sideAgentStatusEl!: HTMLElement;
+    private sideAgentInputEl!: HTMLInputElement;
+    private sideAgentSendBtnEl!: HTMLButtonElement;
+    private sideAgentOpen = false;
+    private sideAgentRaf: number | null = null;
 
     private blockInput!: SiYuanBlockInput;
     private questionMiniEditors: SiYuanMiniEditor[] = [];
@@ -154,6 +161,7 @@ export class SidebarView {
     private unsubStore: (() => void) | null = null;
     private unsubRunner: (() => void) | null = null;
     private unsubSideNote: (() => void) | null = null;
+    private unsubSideAgent: (() => void) | null = null;
     private lastRunnerBusy = false;
     private streamRenderRaf: number | null = null;
 
@@ -217,6 +225,9 @@ export class SidebarView {
                 this.renderStreamingSlot();
                 this.renderQuestionCard();
                 this.syncComposerState();
+                if (this.sideAgentOpen) {
+                    this.renderSideAgentPopover();
+                }
                 return;
             }
 
@@ -225,6 +236,14 @@ export class SidebarView {
                     this.streamRenderRaf = null;
                     if (this.activeChatId === changedChatId && this.viewMode === "chat") {
                         this.renderStreamingSlot();
+                        if (this.sideAgentOpen) {
+                            const mainState = this.runner.getState(changedChatId);
+                            const liveLabel = mainState.busy
+                                ? mainState.activeToolStatus || "Generating…"
+                                : "";
+                            this.sideAgentStatusEl.textContent = liveLabel;
+                            this.sideAgentStatusEl.classList.toggle("lh-side-agent__status--live", mainState.busy);
+                        }
                     }
                 });
             }
@@ -233,6 +252,20 @@ export class SidebarView {
         this.unsubSideNote = this.runner.subscribeSideNote((changedChatId, threadId) => {
             if (changedChatId === this.activeChatId && this.viewMode === "chat") {
                 this.updateSideNoteInPlace(threadId);
+            }
+        });
+
+        this.unsubSideAgent = this.runner.subscribeSideAgent((changedChatId) => {
+            if (changedChatId !== this.activeChatId) return;
+            this.syncSideAgentButton();
+            if (!this.sideAgentOpen) return;
+            if (this.sideAgentRaf === null) {
+                this.sideAgentRaf = requestAnimationFrame(() => {
+                    this.sideAgentRaf = null;
+                    if (this.activeChatId === changedChatId && this.sideAgentOpen) {
+                        this.renderSideAgentPopover();
+                    }
+                });
             }
         });
 
@@ -267,9 +300,14 @@ export class SidebarView {
             cancelAnimationFrame(this.streamRenderRaf);
             this.streamRenderRaf = null;
         }
+        if (this.sideAgentRaf !== null) {
+            cancelAnimationFrame(this.sideAgentRaf);
+            this.sideAgentRaf = null;
+        }
         this.unsubStore?.();
         this.unsubRunner?.();
         this.unsubSideNote?.();
+        this.unsubSideAgent?.();
         if (this.boundDocClickListener) {
             document.removeEventListener("click", this.boundDocClickListener);
         }
@@ -555,6 +593,25 @@ export class SidebarView {
                         <button type="button" class="lh-scroll-bottom-btn fn__none" data-action="scroll-to-bottom" title="Scroll to bottom" aria-label="Scroll to bottom">
                             <svg viewBox="0 0 16 16" width="16" height="16"><path fill="currentColor" d="M8 2.5a.75.75 0 0 1 .75.75v7.69l2.72-2.72a.75.75 0 1 1 1.06 1.06l-4 4a.75.75 0 0 1-1.06 0l-4-4a.75.75 0 1 1 1.06-1.06l2.72 2.72V3.25A.75.75 0 0 1 8 2.5z"/></svg>
                         </button>
+                        <div class="lh-side-agent-popover fn__none" role="dialog" aria-label="Side Agent">
+                            <div class="lh-side-agent__header">
+                                <div class="lh-side-agent__title-group">
+                                    <span class="lh-side-agent__title">Side Agent</span>
+                                    <span class="lh-side-agent__status"></span>
+                                </div>
+                                <div class="lh-side-agent__header-actions">
+                                    <button type="button" class="lh-side-agent__icon-btn fn__none" data-action="side-agent-clear" title="Clear" aria-label="Clear">${ICON.trash}</button>
+                                    <button type="button" class="lh-side-agent__icon-btn" data-action="side-agent-close" title="Close (Esc)" aria-label="Close">×</button>
+                                </div>
+                            </div>
+                            <div class="lh-side-agent__messages fn__none"></div>
+                            <form class="lh-side-agent__form">
+                                <input type="text" class="lh-side-agent__input" placeholder="Ask…" autocomplete="off" />
+                                <button type="submit" class="lh-side-agent__send-btn" title="Send" aria-label="Send">
+                                    <svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>
+                                </button>
+                            </form>
+                        </div>
                         <div class="lh-composer-host"></div>
                     </div>
                 </div>
@@ -586,6 +643,11 @@ export class SidebarView {
         this.streamingSlotEl = this.rootElement.querySelector(".lh-streaming-slot") as HTMLElement;
         this.questionSlotEl = this.rootElement.querySelector(".lh-question-slot") as HTMLElement;
         this.blockInputContainerEl = this.rootElement.querySelector(".lh-composer-host") as HTMLElement;
+        this.sideAgentPopoverEl = this.rootElement.querySelector(".lh-side-agent-popover") as HTMLElement;
+        this.sideAgentMsgsEl = this.rootElement.querySelector(".lh-side-agent__messages") as HTMLElement;
+        this.sideAgentStatusEl = this.rootElement.querySelector(".lh-side-agent__status") as HTMLElement;
+        this.sideAgentInputEl = this.rootElement.querySelector(".lh-side-agent__input") as HTMLInputElement;
+        this.sideAgentSendBtnEl = this.rootElement.querySelector(".lh-side-agent__send-btn") as HTMLButtonElement;
 
         this.blockInput = new SiYuanBlockInput(this.blockInputContainerEl, {
             app: this.callbacks.app,
@@ -684,6 +746,9 @@ export class SidebarView {
                 const nextMech = s.quizzingMechanic === "explain" ? "quiz" : "explain";
                 this.stores.settingsStore.save({ quizzingMechanic: nextMech });
             },
+            onToggleSideAgent: () => {
+                this.toggleSideAgent();
+            },
             onSubmit: (payload) => void this.handleUserSubmit(payload),
             onStop: () => {
                 if (!this.activeChatId) return;
@@ -752,6 +817,8 @@ export class SidebarView {
         this.renderStreamingSlot();
         this.renderQuestionCard();
         this.syncComposerState();
+        this.syncSideAgentButton();
+        if (this.sideAgentOpen) this.renderSideAgentPopover();
     }
 
     private getActiveChat(): ChatRecord | null {
@@ -1574,6 +1641,10 @@ export class SidebarView {
     private bindEvents(): void {
         this.boundDocKeydownListener = (ev: KeyboardEvent) => {
             if (ev.key === "Escape") {
+                if (this.sideAgentOpen) {
+                    this.toggleSideAgent();
+                    return;
+                }
                 if (this.viewMode === "chats") {
                     this.viewMode = "chat";
                     this.syncViewMode();
@@ -1841,6 +1912,20 @@ export class SidebarView {
                 if (this.activeChatId) this.runner.dismissActiveProblem(this.activeChatId);
             } else if (action === "next-problem") {
                 if (this.activeChatId) void this.runner.requestNextProblem(this.activeChatId);
+            } else if (action === "side-agent-close") {
+                this.sideAgentOpen = false;
+                this.sideAgentPopoverEl?.classList.add("fn__none");
+                this.syncSideAgentButton();
+            } else if (action === "side-agent-clear") {
+                if (this.activeChatId) {
+                    this.runner.clearSideAgent(this.activeChatId);
+                    this.renderSideAgentPopover();
+                }
+            } else if (action === "side-agent-chip") {
+                const prompt = target.dataset.prompt;
+                if (prompt && this.activeChatId) {
+                    void this.runner.askSideAgent(this.activeChatId, prompt);
+                }
             } else if (action === "scroll-to-bottom") {
                 if (this.streamEl) {
                     this.streamEl.scrollTop = this.streamEl.scrollHeight;
@@ -1852,6 +1937,22 @@ export class SidebarView {
                     void this.handleUserSubmit({ displayMarkdown: prompt, referencedBlockIds: [] });
                 }
             }
+        });
+
+        // Side Agent form submit / stop
+        const sideAgentForm = this.sideAgentPopoverEl?.querySelector(".lh-side-agent__form") as HTMLFormElement | null;
+        sideAgentForm?.addEventListener("submit", (ev) => {
+            ev.preventDefault();
+            if (!this.activeChatId) return;
+            const st = this.runner.getSideAgentState(this.activeChatId);
+            if (st.busy) {
+                this.runner.abortSideAgent(this.activeChatId);
+                return;
+            }
+            const q = this.sideAgentInputEl?.value.trim() ?? "";
+            if (!q) return;
+            if (this.sideAgentInputEl) this.sideAgentInputEl.value = "";
+            void this.runner.askSideAgent(this.activeChatId, q);
         });
 
         this.bindSelectionBarEvents();
@@ -2510,6 +2611,85 @@ export class SidebarView {
                 threadId: sn.id,
             });
         });
+    }
+
+    private toggleSideAgent(): void {
+        this.sideAgentOpen = !this.sideAgentOpen;
+        this.sideAgentPopoverEl?.classList.toggle("fn__none", !this.sideAgentOpen);
+        this.syncSideAgentButton();
+        if (this.sideAgentOpen) {
+            this.renderSideAgentPopover();
+            window.requestAnimationFrame(() => this.sideAgentInputEl?.focus());
+        }
+    }
+
+    private syncSideAgentButton(): void {
+        if (!this.activeChatId) {
+            this.blockInput?.setSideAgentState(this.sideAgentOpen, false, false);
+            return;
+        }
+        const st = this.runner.getSideAgentState(this.activeChatId);
+        this.blockInput?.setSideAgentState(this.sideAgentOpen, st.entries.length > 0, st.busy);
+    }
+
+    private renderSideAgentPopover(): void {
+        if (!this.sideAgentPopoverEl || !this.sideAgentMsgsEl || !this.activeChatId) return;
+
+        const st = this.runner.getSideAgentState(this.activeChatId);
+        const mainState = this.runner.getState(this.activeChatId);
+        const hasContent = st.entries.length > 0 || st.busy || Boolean(st.error);
+
+        const clearBtn = this.sideAgentPopoverEl.querySelector('[data-action="side-agent-clear"]');
+        clearBtn?.classList.toggle("fn__none", st.entries.length === 0 && !st.error);
+
+        if (this.sideAgentStatusEl) {
+            if (mainState.busy) {
+                this.sideAgentStatusEl.textContent = mainState.activeToolStatus || "Generating…";
+                this.sideAgentStatusEl.classList.add("lh-side-agent__status--live");
+            } else {
+                this.sideAgentStatusEl.textContent = "";
+                this.sideAgentStatusEl.classList.remove("lh-side-agent__status--live");
+            }
+        }
+
+        if (this.sideAgentSendBtnEl) {
+            if (st.busy) {
+                this.sideAgentSendBtnEl.innerHTML = `<svg viewBox="0 0 24 24" width="10" height="10" fill="currentColor"><rect x="4" y="4" width="16" height="16" rx="2"/></svg>`;
+                this.sideAgentSendBtnEl.title = "Stop";
+                this.sideAgentSendBtnEl.classList.add("lh-side-agent__send-btn--stop");
+            } else {
+                this.sideAgentSendBtnEl.innerHTML = `<svg viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="22" y1="2" x2="11" y2="13"/><polygon points="22 2 15 22 11 13 2 9 22 2"/></svg>`;
+                this.sideAgentSendBtnEl.title = "Send";
+                this.sideAgentSendBtnEl.classList.remove("lh-side-agent__send-btn--stop");
+            }
+        }
+
+        if (!hasContent) {
+            this.sideAgentMsgsEl.classList.add("fn__none");
+            this.sideAgentMsgsEl.innerHTML = "";
+            return;
+        }
+
+        this.sideAgentMsgsEl.classList.remove("fn__none");
+        const htmlParts: string[] = st.entries.map((entry) =>
+            entry.role === "user"
+                ? `<div class="lh-side-agent__msg lh-side-agent__msg--user">${escapeHtml(entry.text)}</div>`
+                : `<div class="lh-side-agent__msg lh-side-agent__msg--assistant b3-typography">${renderMarkdown(entry.text)}</div>`,
+        );
+
+        if (st.busy) {
+            htmlParts.push(
+                st.streamingText
+                    ? `<div class="lh-side-agent__msg lh-side-agent__msg--assistant b3-typography">${renderMarkdown(st.streamingText)}</div>`
+                    : `<div class="lh-side-agent__thinking"><span class="lh-typing-dots"><span></span><span></span><span></span></span></div>`,
+            );
+        }
+        if (st.error) {
+            htmlParts.push(`<div class="lh-side-agent__error">${escapeHtml(st.error)}</div>`);
+        }
+
+        this.sideAgentMsgsEl.innerHTML = htmlParts.join("\n");
+        this.sideAgentMsgsEl.scrollTop = this.sideAgentMsgsEl.scrollHeight;
     }
 
     private async submitActiveQuestionDraft(dontKnow: boolean): Promise<void> {
