@@ -130,6 +130,7 @@ export class SidebarView {
     private boundDocMouseDownListener?: (e: MouseEvent) => void;
     private selectionBarEl!: HTMLElement;
     private currentSelectionQuote = "";
+    private currentSelectionMarkdown = "";
     private currentSelectionAnchor: {
         messageId: string;
         blockIndex: number;
@@ -1208,6 +1209,15 @@ export class SidebarView {
         }
 
         if (parts.length === 0) return "";
+        const hasProse = m.content.some((b) => b.type === "text" && b.text.trim().length > 0);
+        if (hasProse) {
+            parts.push(`
+                <div class="lh-msg__meta lh-msg__meta--assistant">
+                    <button type="button" class="lh-msg-action-btn" data-action="copy-assistant-msg" data-msg-id="${escapeHtml(m.id)}" title="Copy message as Markdown" aria-label="Copy message as Markdown">${ICON.copy}</button>
+                    <button type="button" class="lh-msg-action-btn" data-action="insert-assistant-msg" data-msg-id="${escapeHtml(m.id)}" title="Insert full message into active note at cursor" aria-label="Insert full message into active note">${ICON.insert}</button>
+                </div>
+            `);
+        }
         return `<div class="lh-msg lh-msg--assistant" data-msg-id="${escapeHtml(m.id)}">${parts.join("\n")}</div>`;
     }
 
@@ -1786,6 +1796,43 @@ export class SidebarView {
             } else if (action === "undo-user-msg") {
                 const msgId = target.dataset.msgId;
                 if (msgId) this.undoUserMessage(msgId);
+            } else if (action === "copy-assistant-msg" || action === "insert-assistant-msg") {
+                const msgId = target.dataset.msgId;
+                const chat = this.peekActiveChat();
+                if (!msgId || !chat) return;
+                const msg = chat.messages.find((m) => m.id === msgId);
+                if (!msg || msg.role !== "assistant") return;
+                const rawMd = msg.content
+                    .filter((b): b is { type: "text"; text: string } => b.type === "text" && b.text.trim().length > 0)
+                    .map((b) => b.text.trim())
+                    .join("\n\n");
+                if (!rawMd) return;
+
+                if (action === "copy-assistant-msg") {
+                    void this.copyTextToClipboard(rawMd).then((ok) => {
+                        if (ok) {
+                            target.innerHTML = ICON.check;
+                            target.classList.add("lh-msg-action-btn--done");
+                            setTimeout(() => {
+                                target.innerHTML = ICON.copy;
+                                target.classList.remove("lh-msg-action-btn--done");
+                            }, 1400);
+                        }
+                    });
+                } else {
+                    const res = insertMarkdownAtCursor(rawMd);
+                    if (res.ok) {
+                        target.innerHTML = ICON.check;
+                        target.classList.add("lh-msg-action-btn--done");
+                        setTimeout(() => {
+                            target.innerHTML = ICON.insert;
+                            target.classList.remove("lh-msg-action-btn--done");
+                        }, 1400);
+                        showMessage("Inserted full message at cursor", 1800, "info");
+                    } else {
+                        showMessage(res.reason || "Could not insert into active note.", 3000, "info");
+                    }
+                }
             } else if (action === "toggle-option") {
                 const val = target.dataset.optValue;
                 const chat = this.getActiveChat();
@@ -1974,7 +2021,9 @@ export class SidebarView {
 
     private hideSelectionBar(): void {
         this.currentSelectionQuote = "";
+        this.currentSelectionMarkdown = "";
         this.currentSelectionAnchor = null;
+        this.streamEl?.classList.remove("lh-has-selection");
         this.selectionBarEl?.classList.add("fn__none");
     }
 
@@ -2090,8 +2139,7 @@ export class SidebarView {
             // Don't hijack native input/textarea/Protyle editor context menus
             if (ancestorEl.closest("input, textarea, .protyle-wysiwyg")) return;
 
-            const { text } = this.extractLatexAwareText(range, true);
-            const copyText = text || sel.toString();
+            const copyText = this.extractRangeMarkdown(range) || sel.toString();
             if (!copyText) return;
 
             ev.preventDefault();
@@ -2105,6 +2153,18 @@ export class SidebarView {
                     void this.copyTextToClipboard(copyText).then((ok) => {
                         if (ok) showMessage("Copied", 1500, "info");
                     });
+                },
+            });
+            menu.addItem({
+                icon: "iconAdd",
+                label: "Insert into note",
+                click: () => {
+                    const res = insertMarkdownAtCursor(copyText);
+                    if (res.ok) {
+                        showMessage("Inserted at cursor", 1800, "info");
+                    } else {
+                        showMessage(res.reason || "Could not insert into active note.", 3000, "info");
+                    }
                 },
             });
             menu.open({ x: ev.clientX, y: ev.clientY });
@@ -2136,6 +2196,9 @@ export class SidebarView {
             return;
         }
 
+        // Suppress per-block hover toolbars while any text is selected in the chat stream
+        this.streamEl.classList.add("lh-has-selection");
+
         // Only show on teacher/assistant prose or question statements
         const insideTeachable = anchorEl.closest(
             ".lh-assistant-prose, .lh-question-card__q, .lh-qa-history__q, .lh-qa-history__exp",
@@ -2158,6 +2221,7 @@ export class SidebarView {
         }
 
         this.currentSelectionQuote = quote.length > 420 ? `${quote.slice(0, 417)}...` : quote;
+        this.currentSelectionMarkdown = this.extractRangeMarkdown(range) || quote;
 
         // Capture block anchor if selection is inside a decorated assistant step block
         const stepBlock = anchorEl.closest(".lh-step-block") as HTMLElement | null;
@@ -2210,8 +2274,13 @@ export class SidebarView {
 
         this.boundSelectionChangeListener = () => {
             const sel = window.getSelection();
-            if (!sel || sel.isCollapsed) {
+            if (!sel || sel.isCollapsed || sel.rangeCount === 0) {
                 this.hideSelectionBar();
+                return;
+            }
+            const anchorNode = sel.anchorNode;
+            if (anchorNode && this.streamEl?.contains(anchorNode)) {
+                this.streamEl.classList.add("lh-has-selection");
             }
         };
         document.addEventListener("selectionchange", this.boundSelectionChangeListener);
@@ -2233,6 +2302,7 @@ export class SidebarView {
             if (!btn) return;
             const rawAction = btn.dataset.selAction;
             const quote = this.currentSelectionQuote;
+            const selectedMd = this.currentSelectionMarkdown || quote;
             const anchor = this.currentSelectionAnchor;
             this.hideSelectionBar();
             window.getSelection()?.removeAllRanges();
@@ -2240,7 +2310,7 @@ export class SidebarView {
             if (!quote || !rawAction) return;
 
             if (rawAction === "insert-cursor") {
-                const res = insertMarkdownAtCursor(quote);
+                const res = insertMarkdownAtCursor(selectedMd);
                 if (res.ok) {
                     showMessage("Inserted at cursor", 1800, "info");
                 } else {
@@ -2336,14 +2406,28 @@ export class SidebarView {
             let blockIndex = 0;
 
             proseBlocks.forEach((proseEl) => {
-                const candidates = Array.from(
-                    proseEl.querySelectorAll<HTMLElement>("p, li, .lh-math-block, blockquote"),
-                ).filter((el) => {
-                    // Avoid double-decorating elements nested inside another matched step block (e.g. <p> inside <li>)
-                    const parentMatch = el.parentElement?.closest("p, li, .lh-math-block, blockquote");
+                // Wrap bare <table> elements in a relative wrapper so the floating hover toolbar renders cleanly
+                proseEl.querySelectorAll<HTMLTableElement>("table").forEach((tableEl) => {
+                    if (tableEl.parentElement?.classList.contains("lh-table-wrap")) return;
+                    const wrap = document.createElement("div");
+                    wrap.className = "lh-table-wrap";
+                    tableEl.parentNode?.insertBefore(wrap, tableEl);
+                    wrap.appendChild(tableEl);
+                });
+
+                const selector = "p, li, .lh-math-block, blockquote, .lh-table-wrap, pre, h1, h2, h3, h4, h5, h6";
+                const candidates = Array.from(proseEl.querySelectorAll<HTMLElement>(selector)).filter((el) => {
+                    // Avoid double-decorating elements nested inside another matched step block (e.g. <p> inside <li> or <td>)
+                    const parentMatch = el.parentElement?.closest(selector);
                     if (parentMatch && proseEl.contains(parentMatch)) return false;
                     // Skip tiny empty paragraphs
-                    if (!el.classList.contains("lh-math-block") && !(el.textContent ?? "").trim()) return false;
+                    if (
+                        !el.classList.contains("lh-math-block") &&
+                        !el.classList.contains("lh-table-wrap") &&
+                        !(el.textContent ?? "").trim()
+                    ) {
+                        return false;
+                    }
                     return true;
                 });
 
@@ -2777,12 +2861,138 @@ export class SidebarView {
         );
     }
 
-    /** Convert a rendered assistant step block back into clean Markdown (preserving KaTeX, formatting, code). */
-    private extractBlockMarkdown(blockEl: HTMLElement): string {
-        const clone = blockEl.cloneNode(true) as HTMLElement;
-        clone.querySelectorAll(".lh-block-actions, .lh-sidenote-slot, .lh-sidenote").forEach((el) => el.remove());
+    /** Convert a DOM subtree into clean GFM Markdown (preserving lists, tables, KaTeX, headings, code, quotes). */
+    private domToMarkdown(root: Node): string {
+        const BLOCK_TAGS = new Set([
+            "P",
+            "DIV",
+            "H1",
+            "H2",
+            "H3",
+            "H4",
+            "H5",
+            "H6",
+            "UL",
+            "OL",
+            "BLOCKQUOTE",
+            "PRE",
+            "TABLE",
+            "HR",
+        ]);
 
-        const toMd = (node: Node): string => {
+        const serializeList = (listEl: HTMLElement, depth: number): string => {
+            const ordered = listEl.tagName === "OL";
+            const startAttr = ordered ? Number(listEl.getAttribute("start") ?? "1") : 1;
+            const startNum = Number.isFinite(startAttr) && startAttr > 0 ? startAttr : 1;
+            const items = Array.from(listEl.children).filter((c): c is HTMLElement => c.tagName === "LI");
+            return items
+                .map((li, i) => serializeListItem(li, depth, ordered ? `${startNum + i}. ` : "- "))
+                .filter(Boolean)
+                .join("\n");
+        };
+
+        const serializeListItem = (li: HTMLElement, depth: number, marker: string): string => {
+            const indent = "  ".repeat(depth);
+            const inlineParts: string[] = [];
+            const nestedLists: string[] = [];
+
+            for (const child of Array.from(li.childNodes)) {
+                if (child.nodeType === Node.ELEMENT_NODE) {
+                    const childEl = child as HTMLElement;
+                    if (childEl.tagName === "UL" || childEl.tagName === "OL") {
+                        const sub = serializeList(childEl, depth + 1);
+                        if (sub) nestedLists.push(sub);
+                        continue;
+                    }
+                    if (childEl.tagName === "P") {
+                        const pMd = Array.from(childEl.childNodes).map((c) => toMd(c, depth)).join("").trim();
+                        if (pMd) inlineParts.push(pMd);
+                        continue;
+                    }
+                }
+                inlineParts.push(toMd(child, depth));
+            }
+
+            const mainText = inlineParts.join("").replace(/\n{2,}/g, "\n").trim();
+            const firstLine = `${indent}${marker}${mainText}`;
+            return nestedLists.length > 0 ? `${firstLine}\n${nestedLists.join("\n")}` : firstLine;
+        };
+
+        const serializeTable = (tableEl: HTMLElement): string => {
+            const rows: HTMLTableRowElement[] = [];
+            const thead = tableEl.querySelector("thead");
+            if (thead) {
+                rows.push(...Array.from(thead.querySelectorAll("tr")));
+            }
+            const tbodies = Array.from(tableEl.querySelectorAll("tbody"));
+            if (tbodies.length > 0) {
+                for (const tb of tbodies) {
+                    rows.push(...Array.from(tb.querySelectorAll("tr")));
+                }
+            } else if (!thead) {
+                rows.push(...Array.from(tableEl.querySelectorAll("tr")));
+            }
+            if (rows.length === 0) return "";
+
+            const matrix = rows.map((tr) =>
+                Array.from(tr.children)
+                    .filter((c): c is HTMLElement => c.tagName === "TH" || c.tagName === "TD")
+                    .map((cell) =>
+                        Array.from(cell.childNodes)
+                            .map((c) => toMd(c, 0))
+                            .join("")
+                            .replace(/\r?\n/g, "<br>")
+                            .replace(/\|/g, "\\|")
+                            .trim(),
+                    ),
+            );
+            const colCount = Math.max(...matrix.map((r) => r.length), 0);
+            if (colCount === 0) return "";
+
+            const padRow = (r: string[]) => {
+                const padded = [...r];
+                while (padded.length < colCount) padded.push("");
+                return `| ${padded.join(" | ")} |`;
+            };
+
+            const header = padRow(matrix[0]!);
+            const sep = `| ${Array(colCount).fill("---").join(" | ")} |`;
+            const body = matrix.slice(1).map(padRow);
+            return [header, sep, ...body].join("\n");
+        };
+
+        const joinChildren = (el: HTMLElement, depth: number): string => {
+            const hasBlockChild = Array.from(el.children).some(
+                (c) => BLOCK_TAGS.has(c.tagName) || c.classList.contains("lh-math-block"),
+            );
+            if (!hasBlockChild) {
+                return Array.from(el.childNodes).map((c) => toMd(c, depth)).join("");
+            }
+            const chunks: string[] = [];
+            let inlineBuf = "";
+            const flushInline = () => {
+                const trimmed = inlineBuf.trim();
+                if (trimmed) chunks.push(trimmed);
+                inlineBuf = "";
+            };
+            for (const child of Array.from(el.childNodes)) {
+                if (
+                    child.nodeType === Node.ELEMENT_NODE &&
+                    (BLOCK_TAGS.has((child as HTMLElement).tagName) ||
+                        (child as HTMLElement).classList.contains("lh-math-block"))
+                ) {
+                    flushInline();
+                    const blockMd = toMd(child, depth).trim();
+                    if (blockMd) chunks.push(blockMd);
+                } else {
+                    inlineBuf += toMd(child, depth);
+                }
+            }
+            flushInline();
+            return chunks.join("\n\n");
+        };
+
+        const toMd = (node: Node, depth: number): string => {
             if (node.nodeType === Node.TEXT_NODE) {
                 return node.textContent ?? "";
             }
@@ -2790,6 +3000,7 @@ export class SidebarView {
             const el = node as HTMLElement;
             const tag = el.tagName;
 
+            if (el.classList.contains("katex-mathml")) return "";
             if (el.classList.contains("katex")) {
                 const ann = el.querySelector('annotation[encoding="application/x-tex"]');
                 if (ann?.textContent) {
@@ -2805,6 +3016,7 @@ export class SidebarView {
                 }
             }
             if (tag === "BR") return "\n";
+            if (tag === "HR") return "---";
             if (tag === "PRE") {
                 const codeEl = el.querySelector("code");
                 const langMatch = codeEl?.className.match(/language-([a-zA-Z0-9_+-]+)/);
@@ -2815,11 +3027,23 @@ export class SidebarView {
             if (tag === "CODE") {
                 return `\`${el.textContent ?? ""}\``;
             }
+            if (tag === "TABLE") {
+                return serializeTable(el);
+            }
+            if (tag === "UL" || tag === "OL") {
+                return serializeList(el, depth);
+            }
+            if (tag === "LI") {
+                return serializeListItem(el, depth, "- ");
+            }
+            if (tag === "P" || tag === "DIV") {
+                return joinChildren(el, depth);
+            }
 
-            const inner = Array.from(el.childNodes).map(toMd).join("");
-            if (tag === "STRONG" || tag === "B") return `**${inner}**`;
-            if (tag === "EM" || tag === "I") return `*${inner}*`;
-            if (tag === "DEL" || tag === "S") return `~~${inner}~~`;
+            const inner = Array.from(el.childNodes).map((c) => toMd(c, depth)).join("");
+            if (tag === "STRONG" || tag === "B") return inner ? `**${inner}**` : "";
+            if (tag === "EM" || tag === "I") return inner ? `*${inner}*` : "";
+            if (tag === "DEL" || tag === "S") return inner ? `~~${inner}~~` : "";
             if (tag === "A") {
                 const href = el.getAttribute("href");
                 return href ? `[${inner}](${href})` : inner;
@@ -2838,9 +3062,86 @@ export class SidebarView {
             return inner;
         };
 
-        return toMd(clone)
+        return toMd(root, 0)
             .replace(/\n{3,}/g, "\n\n")
             .trim();
+    }
+
+    /** Convert a rendered assistant step block back into clean Markdown (preserving lists, tables, KaTeX, formatting, code). */
+    private extractBlockMarkdown(blockEl: HTMLElement): string {
+        const clone = blockEl.cloneNode(true) as HTMLElement;
+        clone.querySelectorAll(".lh-block-actions, .lh-sidenote-slot, .lh-sidenote").forEach((el) => el.remove());
+
+        // If inserting a single <li>, preserve its list marker (- or 1.) based on its parent list
+        if (blockEl.tagName === "LI") {
+            const parentList = blockEl.parentElement;
+            if (parentList?.tagName === "OL") {
+                const siblings = Array.from(parentList.children).filter((c) => c.tagName === "LI");
+                const idx = siblings.indexOf(blockEl);
+                const startAttr = Number(parentList.getAttribute("start") ?? "1");
+                const startNum = Number.isFinite(startAttr) && startAttr > 0 ? startAttr : 1;
+                const ol = document.createElement("ol");
+                ol.setAttribute("start", String(startNum + (idx >= 0 ? idx : 0)));
+                ol.appendChild(clone);
+                return this.domToMarkdown(ol);
+            }
+            const ul = document.createElement("ul");
+            ul.appendChild(clone);
+            return this.domToMarkdown(ul);
+        }
+
+        return this.domToMarkdown(clone);
+    }
+
+    /** Convert a user DOM selection Range into clean Markdown (preserving multi-block structure, lists, tables, KaTeX). */
+    private extractRangeMarkdown(range: Range): string {
+        const ancestorEl =
+            range.commonAncestorContainer.nodeType === Node.ELEMENT_NODE
+                ? (range.commonAncestorContainer as HTMLElement)
+                : range.commonAncestorContainer.parentElement;
+
+        // Entire selection inside a single rendered KaTeX equation
+        const enclosingKatex = ancestorEl?.closest(".katex");
+        if (enclosingKatex) {
+            const ann = enclosingKatex.querySelector('annotation[encoding="application/x-tex"]');
+            if (ann?.textContent) {
+                const tex = ann.textContent.trim();
+                const isDisplay = Boolean(enclosingKatex.closest(".lh-math-block, .katex-display"));
+                return isDisplay ? `$$\n${tex}\n$$` : `$${tex}$`;
+            }
+        }
+
+        const wrapper = document.createElement("div");
+        wrapper.appendChild(range.cloneContents());
+        wrapper.querySelectorAll(".lh-block-actions, .lh-sidenote-slot, .lh-sidenote").forEach((el) => el.remove());
+
+        const childTags = Array.from(wrapper.children).map((c) => c.tagName);
+
+        // If selection spanned <li> items inside a <ul>/<ol>, wrap them so bullets/numbers are preserved
+        if (childTags.length > 0 && childTags.every((t) => t === "LI")) {
+            const parentList = ancestorEl?.closest("ol, ul");
+            const listEl = document.createElement(parentList?.tagName === "OL" ? "ol" : "ul");
+            while (wrapper.firstChild) listEl.appendChild(wrapper.firstChild);
+            return this.domToMarkdown(listEl);
+        }
+
+        // If selection spanned table rows/sections without enclosing <table>, wrap in <table>
+        if (
+            childTags.length > 0 &&
+            childTags.every((t) => t === "TR" || t === "THEAD" || t === "TBODY" || t === "TH" || t === "TD")
+        ) {
+            const tableEl = document.createElement("table");
+            if (childTags.every((t) => t === "TH" || t === "TD")) {
+                const tr = document.createElement("tr");
+                while (wrapper.firstChild) tr.appendChild(wrapper.firstChild);
+                tableEl.appendChild(tr);
+            } else {
+                while (wrapper.firstChild) tableEl.appendChild(wrapper.firstChild);
+            }
+            return this.domToMarkdown(tableEl);
+        }
+
+        return this.domToMarkdown(wrapper);
     }
 
     private async copyTextToClipboard(text: string): Promise<boolean> {
