@@ -3685,15 +3685,23 @@
 .lh-side-agent__messages {
     display: flex;
     flex-direction: column;
-    gap: 7px;
-    padding: 6px 10px;
-    max-height: 220px;
+    gap: 8px;
+    padding: 8px 12px;
+    max-height: 260px;
     overflow-y: auto;
+    overflow-x: hidden;
     overscroll-behavior: contain;
     border-top: 1px solid var(--lh-glass-border);
     border-bottom: 1px solid var(--lh-glass-border);
     font-size: 12px;
-    line-height: 1.48;
+    line-height: 1.52;
+    user-select: text !important;
+    -webkit-user-select: text !important;
+
+    & * {
+        user-select: text !important;
+        -webkit-user-select: text !important;
+    }
 
     &.fn__none {
         display: none !important;
@@ -3701,6 +3709,7 @@
 }
 
 .lh-side-agent__msg {
+    flex-shrink: 0;
     max-width: 100%;
     word-break: break-word;
 
@@ -3718,11 +3727,14 @@
 
     &--assistant {
         align-self: stretch;
+        width: 100%;
+        box-sizing: border-box;
+        overflow: visible !important;
         color: var(--b3-theme-on-background);
         font-size: 12px;
 
         p {
-            margin: 0 0 5px;
+            margin: 0 0 6px;
             &:last-child {
                 margin-bottom: 0;
             }
@@ -3730,8 +3742,34 @@
 
         ul,
         ol {
-            margin: 3px 0 5px;
-            padding-left: 16px;
+            margin: 4px 0 6px !important;
+            padding-left: 24px !important;
+            list-style-position: outside;
+        }
+
+        li {
+            margin: 2px 0;
+        }
+
+        hr {
+            border: none !important;
+            border-top: 1px solid var(--lh-glass-border) !important;
+            background: none !important;
+            height: 0 !important;
+            margin: 8px 0 !important;
+            &::before,
+            &::after {
+                display: none !important;
+                content: none !important;
+            }
+        }
+
+        .lh-math-block {
+            margin: 6px 0;
+            padding: 2px 0;
+            overflow-x: auto;
+            overflow-y: visible;
+            color: var(--b3-theme-on-background);
         }
 
         pre {
