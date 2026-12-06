@@ -43,6 +43,13 @@ interface PersistedGraphState {
     positions: Record<string, Position>;
 }
 
+export type StoreChangeScope = "chats" | "graph" | "settings" | "all";
+
+export interface StoreChangeEvent {
+    scope: StoreChangeScope;
+    chatId?: string;
+}
+
 export class SiYuanHarnessStores {
     public readonly chatStore: ChatStore;
     public readonly graphStore: GraphStore;
@@ -59,7 +66,7 @@ export class SiYuanHarnessStores {
         positions: {},
     };
     private settings: PluginSettings = { ...DEFAULT_PLUGIN_SETTINGS };
-    private listeners = new Set<() => void>();
+    private listeners = new Set<(event: StoreChangeEvent) => void>();
 
     private chatSaveTimer: ReturnType<typeof setTimeout> | null = null;
     private graphSaveTimer: ReturnType<typeof setTimeout> | null = null;
@@ -112,7 +119,7 @@ export class SiYuanHarnessStores {
                 };
                 this.chats.set(id, record);
                 this.scheduleChatsSave();
-                this.notify();
+                this.notify({ scope: "chats", chatId: id });
                 return structuredClone(record);
             },
 
@@ -129,7 +136,7 @@ export class SiYuanHarnessStores {
                 };
                 this.chats.set(updated.id, updated);
                 this.scheduleChatsSave();
-                this.notify();
+                this.notify({ scope: "chats", chatId: updated.id });
             },
 
             saveTree: (id: string, tree: PlanTree): PlanTree => {
@@ -144,7 +151,7 @@ export class SiYuanHarnessStores {
                 rec.tree = savedTree;
                 rec.updatedAt = new Date().toISOString();
                 this.scheduleChatsSave();
-                this.notify();
+                this.notify({ scope: "chats", chatId: id });
                 return structuredClone(savedTree);
             },
 
@@ -152,7 +159,7 @@ export class SiYuanHarnessStores {
                 const deleted = this.chats.delete(id);
                 if (deleted) {
                     this.scheduleChatsSave();
-                    this.notify();
+                    this.notify({ scope: "chats", chatId: id });
                 }
                 return deleted;
             },
@@ -182,7 +189,7 @@ export class SiYuanHarnessStores {
                 else this.graph.sessions.push({ ...cp });
                 this.recomputeLayoutPositions();
                 this.scheduleGraphSave();
-                this.notify();
+                this.notify({ scope: "graph" });
             },
 
             appendCoverage: (entry: CoverageEntry) => {
@@ -191,7 +198,7 @@ export class SiYuanHarnessStores {
                 }
                 this.recomputeLayoutPositions();
                 this.scheduleGraphSave();
-                this.notify();
+                this.notify({ scope: "graph" });
             },
 
             upsertSource: (source: NotesSource) => {
@@ -199,13 +206,13 @@ export class SiYuanHarnessStores {
                 if (idx >= 0) this.graph.sources[idx] = { ...source };
                 else this.graph.sources.push({ ...source });
                 this.scheduleGraphSave();
-                this.notify();
+                this.notify({ scope: "graph" });
             },
 
             writePositions: (positions: Record<string, Position>) => {
                 this.graph.positions = { ...positions };
                 this.scheduleGraphSave();
-                this.notify();
+                this.notify({ scope: "graph" });
             },
 
             rewriteLedgers: (next) => {
@@ -215,7 +222,7 @@ export class SiYuanHarnessStores {
                 if (next.coverage !== undefined) this.graph.coverage = structuredClone(next.coverage);
                 if (next.sources !== undefined) this.graph.sources = structuredClone(next.sources);
                 this.scheduleGraphSave();
-                this.notify();
+                this.notify({ scope: "graph" });
             },
 
             deleteNode: (nodeId: string) => {
@@ -226,7 +233,7 @@ export class SiYuanHarnessStores {
                 delete this.graph.positions[nodeId];
                 this.recomputeLayoutPositions();
                 this.scheduleGraphSave();
-                this.notify();
+                this.notify({ scope: "graph" });
             },
         };
 
@@ -235,13 +242,13 @@ export class SiYuanHarnessStores {
             save: (patch: Partial<PluginSettings>): PluginSettings => {
                 this.settings = { ...this.settings, ...patch };
                 void this.plugin.saveData(STORAGE_SETTINGS, this.settings);
-                this.notify();
+                this.notify({ scope: "settings" });
                 return { ...this.settings };
             },
         };
     }
 
-    public subscribe(listener: () => void): () => void {
+    public subscribe(listener: (event: StoreChangeEvent) => void): () => void {
         this.listeners.add(listener);
         return () => this.listeners.delete(listener);
     }
@@ -251,10 +258,10 @@ export class SiYuanHarnessStores {
         return this.chats.get(id) ?? null;
     }
 
-    public notify(): void {
+    public notify(event: StoreChangeEvent = { scope: "all" }): void {
         for (const fn of this.listeners) {
             try {
-                fn();
+                fn(event);
             } catch (err) {
                 console.error("[LearnHarness] Store listener error:", err);
             }
@@ -374,6 +381,8 @@ export class SiYuanHarnessStores {
     }
 
     public async flushAll(): Promise<void> {
+        const hadPendingChats = this.chatSaveTimer !== null;
+        const hadPendingGraph = this.graphSaveTimer !== null;
         if (this.chatSaveTimer) {
             clearTimeout(this.chatSaveTimer);
             this.chatSaveTimer = null;
@@ -382,10 +391,15 @@ export class SiYuanHarnessStores {
             clearTimeout(this.graphSaveTimer);
             this.graphSaveTimer = null;
         }
-        await Promise.all([
-            this.plugin.saveData(STORAGE_CHATS, Array.from(this.chats.values())),
-            this.plugin.saveData(STORAGE_GRAPH, this.graph),
-            this.plugin.saveData(STORAGE_SETTINGS, this.settings),
-        ]);
+        const tasks: Array<Promise<unknown>> = [];
+        if (hadPendingChats) {
+            tasks.push(this.plugin.saveData(STORAGE_CHATS, Array.from(this.chats.values())));
+        }
+        if (hadPendingGraph) {
+            tasks.push(this.plugin.saveData(STORAGE_GRAPH, this.graph));
+        }
+        if (tasks.length > 0) {
+            await Promise.all(tasks);
+        }
     }
 }

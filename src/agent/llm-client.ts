@@ -306,6 +306,7 @@ interface WireToolCall {
         name: string;
         arguments: string;
     };
+    extra_content?: Record<string, unknown>;
 }
 
 type WireContentPart =
@@ -417,14 +418,20 @@ export function buildWireMessages(
                 if (block.type === "text" && block.text) textParts.push(block.text);
                 else if (block.type === "thinking" && block.thinking) thinkingParts.push(block.thinking);
                 else if (block.type === "toolCall") {
-                    toolCalls.push({
+                    const wireTc: WireToolCall = {
                         id: block.id,
                         type: "function",
                         function: {
                             name: block.name,
                             arguments: JSON.stringify(block.arguments ?? {}),
                         },
-                    });
+                    };
+                    if (block.extraContent) {
+                        wireTc.extra_content = block.extraContent;
+                    } else if (block.thoughtSignature) {
+                        wireTc.extra_content = { google: { thought_signature: block.thoughtSignature } };
+                    }
+                    toolCalls.push(wireTc);
                 }
             }
 
@@ -600,22 +607,119 @@ async function readSseStream(
     }
 }
 
+interface AccumulatedToolCall {
+    id: string;
+    name: string;
+    argsText: string;
+    extraContent?: Record<string, unknown>;
+    thoughtSignature?: string;
+}
+
+/**
+ * Fallback parser for models/proxies that emit `[Assistant called tool <name> with arguments {...}]`
+ * as plain text instead of structured tool calls.
+ */
+function recoverTextToolCalls(
+    text: string,
+): { cleanedText: string; recovered: AccumulatedToolCall[] } {
+    const markerRe = /\[Assistant called tool\s+([A-Za-z0-9_.-]+)\s+with arguments\s*/g;
+    if (!markerRe.test(text)) {
+        return { cleanedText: text, recovered: [] };
+    }
+    markerRe.lastIndex = 0;
+
+    const recovered: AccumulatedToolCall[] = [];
+    const spans: Array<[number, number]> = [];
+    let match: RegExpExecArray | null;
+
+    while ((match = markerRe.exec(text)) !== null) {
+        const start = match.index;
+        const toolName = match[1]!;
+        let pos = markerRe.lastIndex;
+        while (pos < text.length && /\s/.test(text[pos]!)) pos++;
+        if (text[pos] !== "{") continue;
+
+        let depth = 0;
+        let inString = false;
+        let escaped = false;
+        let endJson = -1;
+        for (let i = pos; i < text.length; i++) {
+            const ch = text[i]!;
+            if (inString) {
+                if (escaped) escaped = false;
+                else if (ch === "\\") escaped = true;
+                else if (ch === '"') inString = false;
+                continue;
+            }
+            if (ch === '"') inString = true;
+            else if (ch === "{") depth++;
+            else if (ch === "}") {
+                depth--;
+                if (depth === 0) {
+                    endJson = i;
+                    break;
+                }
+            }
+        }
+        if (endJson === -1) continue;
+        const argsText = text.slice(pos, endJson + 1);
+        let closeBracket = endJson + 1;
+        while (closeBracket < text.length && /\s/.test(text[closeBracket]!)) closeBracket++;
+        const spanEnd = text[closeBracket] === "]" ? closeBracket + 1 : endJson + 1;
+
+        recovered.push({
+            id: `call_${randomHex(6)}`,
+            name: toolName,
+            argsText,
+        });
+        spans.push([start, spanEnd]);
+        markerRe.lastIndex = spanEnd;
+    }
+
+    if (recovered.length === 0) {
+        return { cleanedText: text, recovered: [] };
+    }
+
+    let cleaned = "";
+    let cursor = 0;
+    for (const [s, e] of spans) {
+        cleaned += text.slice(cursor, s);
+        cursor = e;
+    }
+    cleaned += text.slice(cursor);
+    return { cleanedText: cleaned.trim(), recovered };
+}
+
 function buildAssistantSnapshot(
     messageId: string,
     config: ResolvedModelConfig,
     thinkingAcc: string,
     textAcc: string,
-    toolCalls: Array<{ id: string; name: string; argsText: string }>,
+    toolCalls: AccumulatedToolCall[],
     stopReason?: LhAssistantMessage["stopReason"],
 ): LhAssistantMessage {
+    let finalText = textAcc;
+    let finalTools = toolCalls;
+    let finalStopReason = stopReason;
+
+    // On final snapshot, recover any plain-text `[Assistant called tool ...]` blocks if no structured tool calls were emitted
+    if (stopReason !== undefined && !finalTools.some((tc) => Boolean(tc.name)) && finalText.includes("[Assistant called tool")) {
+        const { cleanedText, recovered } = recoverTextToolCalls(finalText);
+        if (recovered.length > 0) {
+            finalText = cleanedText;
+            finalTools = recovered;
+            finalStopReason = "toolUse";
+        }
+    }
+
     const content: AssistantContentBlock[] = [];
     if (thinkingAcc.trim().length > 0) {
         content.push({ type: "thinking", thinking: thinkingAcc });
     }
-    if (textAcc.length > 0) {
-        content.push({ type: "text", text: textAcc });
+    if (finalText.length > 0) {
+        content.push({ type: "text", text: finalText });
     }
-    for (const tc of toolCalls) {
+    for (const tc of finalTools) {
         if (!tc.name) continue;
         let parsedArgs: Record<string, unknown> = {};
         if (tc.argsText.trim()) {
@@ -630,13 +734,15 @@ function buildAssistantSnapshot(
             id: tc.id || `call_${randomHex(6)}`,
             name: tc.name,
             arguments: parsedArgs,
+            ...(tc.extraContent ? { extraContent: tc.extraContent } : {}),
+            ...(tc.thoughtSignature ? { thoughtSignature: tc.thoughtSignature } : {}),
         });
     }
     return {
         id: messageId,
         role: "assistant",
         content,
-        stopReason,
+        stopReason: finalStopReason,
         model: config.model,
         provider: config.provider,
         timestamp: Date.now(),
@@ -701,7 +807,7 @@ async function streamOpenAIChatCompletions(opts: {
     const messageId = newMessageId();
     let textAcc = "";
     let thinkingAcc = "";
-    const toolCallAccumulators = new Map<number, { id: string; name: string; argsText: string }>();
+    const toolCallAccumulators = new Map<number, AccumulatedToolCall>();
     const emitPartial = createThrottledPartialEmitter(callbacks);
 
     await readSseStream(response, callbacks?.signal, (_event, dataStr) => {
@@ -734,6 +840,16 @@ async function streamOpenAIChatCompletions(opts: {
                 } else {
                     if (tcDelta.id) entry.id = tcDelta.id;
                     if (tcDelta.function?.name) entry.name += tcDelta.function.name;
+                }
+                if (tcDelta.extra_content && typeof tcDelta.extra_content === "object") {
+                    entry.extraContent = tcDelta.extra_content;
+                    const sig = tcDelta.extra_content?.google?.thought_signature;
+                    if (typeof sig === "string" && sig) {
+                        entry.thoughtSignature = sig;
+                    }
+                }
+                if (typeof tcDelta.thought_signature === "string" && tcDelta.thought_signature) {
+                    entry.thoughtSignature = tcDelta.thought_signature;
                 }
                 if (typeof tcDelta.function?.arguments === "string") {
                     entry.argsText += tcDelta.function.arguments;

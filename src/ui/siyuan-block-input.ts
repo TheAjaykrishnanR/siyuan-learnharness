@@ -125,6 +125,7 @@ export class SiYuanBlockInput {
     private actionBtnEl!: HTMLButtonElement;
     private boundDocClick: ((e: MouseEvent) => void) | null = null;
     private boundDocKeydown: ((e: KeyboardEvent) => void) | null = null;
+    private mutationObserver: MutationObserver | null = null;
 
     constructor(container: HTMLElement, opts: SiYuanBlockInputOptions) {
         this.container = container;
@@ -133,6 +134,8 @@ export class SiYuanBlockInput {
     }
 
     public destroy(): void {
+        this.mutationObserver?.disconnect();
+        this.mutationObserver = null;
         if (this.boundDocClick) {
             document.removeEventListener("click", this.boundDocClick);
             this.boundDocClick = null;
@@ -1061,10 +1064,10 @@ export class SiYuanBlockInput {
             this.syncEmptyState();
         });
 
-        const observer = new MutationObserver(() => {
+        this.mutationObserver = new MutationObserver(() => {
             this.syncEmptyState();
         });
-        observer.observe(this.protyleHostEl, { childList: true, subtree: true, characterData: true });
+        this.mutationObserver.observe(this.protyleHostEl, { childList: true, subtree: true, characterData: true });
 
         this.protyleHostEl.addEventListener(
             "keydown",

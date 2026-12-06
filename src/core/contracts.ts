@@ -203,6 +203,9 @@ export interface ToolCallContentBlock {
     id: string;
     name: string;
     arguments: Record<string, unknown>;
+    /** Provider-specific metadata (e.g. Gemini `extra_content.google.thought_signature`) preserved across turns */
+    extraContent?: Record<string, unknown>;
+    thoughtSignature?: string;
 }
 
 export type AssistantContentBlock = TextContentBlock | ThinkingContentBlock | ToolCallContentBlock;

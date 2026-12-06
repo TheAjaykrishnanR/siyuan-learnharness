@@ -114,6 +114,7 @@ export class SidebarView {
     private activeChatId: string | null = null;
     private viewMode: "chat" | "chats" | "graph" = "chat";
     private planExpanded = false;
+    private chatViewDirty = false;
     private questionDraft: ActiveQuestionDraft | null = null;
     private pausedQuestionToolCallId: string | null = null;
 
@@ -177,11 +178,24 @@ export class SidebarView {
 
         this.mount();
 
-        this.unsubStore = this.stores.subscribe(() => {
+        this.unsubStore = this.stores.subscribe((ev) => {
+            if (ev.scope === "settings") {
+                this.syncComposerState();
+                return;
+            }
+            if (ev.scope === "graph") {
+                if (this.viewMode === "graph") {
+                    this.graphView?.refresh();
+                }
+                return;
+            }
+
+            // scope === "chats" | "all"
             this.renderHeaderSelect();
             if (this.viewMode === "graph") {
                 this.graphView?.refresh();
             } else if (this.viewMode === "chat") {
+                if (ev.chatId && ev.chatId !== this.activeChatId) return;
                 this.renderPlanStrip();
                 this.renderTranscript();
                 this.renderQuestionCard();
@@ -721,12 +735,16 @@ export class SidebarView {
             window.requestAnimationFrame(() => this.graphView?.refresh());
         } else if (isChats) {
             window.requestAnimationFrame(() => this.sessionSearchEl?.focus());
+        } else if (this.chatViewDirty) {
+            this.chatViewDirty = false;
+            this.renderAllChat();
         } else {
             this.renderPlanStrip();
         }
     }
 
     private renderAllChat(): void {
+        this.chatViewDirty = false;
         this.lastRunnerBusy = this.activeChatId ? this.runner.getState(this.activeChatId).busy : false;
         this.renderHeaderSelect();
         this.renderPlanStrip();
@@ -762,7 +780,6 @@ export class SidebarView {
     }
 
     private renderHeaderSelect(): void {
-        const chats = this.stores.chatStore.listChats();
         const activeChat = this.peekActiveChat();
         if (this.sessionTitleEl) {
             if (this.viewMode === "chats") {
@@ -778,7 +795,9 @@ export class SidebarView {
             }
         }
 
-        if (!this.sessionListEl) return;
+        if (!this.sessionListEl || this.viewMode !== "chats") return;
+
+        const chats = this.stores.chatStore.listChats();
 
         const q = this.historySearchQuery.trim().toLowerCase();
         const filtered = q
@@ -1585,22 +1604,37 @@ export class SidebarView {
         this.rootElement.addEventListener("click", (e) => {
             const delBtn = (e.target as HTMLElement).closest("[data-delete-id]") as HTMLElement | null;
             if (delBtn) {
+                e.preventDefault();
                 e.stopPropagation();
                 const deleteId = delBtn.dataset.deleteId;
                 if (deleteId) {
+                    this.runner.abortTurn(deleteId);
+                    const wasActive = this.activeChatId === deleteId;
                     this.stores.chatStore.deleteChat(deleteId);
-                    if (this.activeChatId === deleteId) {
+                    if (wasActive) {
+                        this.questionDraft = null;
+                        this.pausedQuestionToolCallId = null;
                         const remaining = this.stores.chatStore.listChats();
                         if (remaining.length > 0) {
-                            this.selectChat(remaining[0]!.id);
+                            this.activeChatId = remaining[0]!.id;
+                            this.chatViewDirty = true;
+                            if (this.viewMode === "chats") {
+                                this.renderHeaderSelect();
+                            } else {
+                                this.renderAllChat();
+                            }
                         } else {
                             const created = this.stores.chatStore.createChat({ title: "New Chat", kind: "teach" });
-                            this.selectChat(created.id);
+                            this.activeChatId = created.id;
+                            this.chatViewDirty = true;
+                            if (this.viewMode === "chats") {
+                                this.renderHeaderSelect();
+                            } else {
+                                this.renderAllChat();
+                            }
                         }
-                    } else {
-                        this.renderHeaderSelect();
                     }
-                    showMessage("Chat deleted", 2000, "info");
+                    showMessage("Chat deleted", 1800, "info");
                 }
                 return;
             }
@@ -1635,6 +1669,9 @@ export class SidebarView {
                 this.syncViewMode();
             } else if (action === "delete-chat") {
                 if (!this.activeChatId) return;
+                this.runner.abortTurn(this.activeChatId);
+                this.questionDraft = null;
+                this.pausedQuestionToolCallId = null;
                 this.stores.chatStore.deleteChat(this.activeChatId);
                 const remaining = this.stores.chatStore.listChats();
                 if (remaining.length > 0) {
