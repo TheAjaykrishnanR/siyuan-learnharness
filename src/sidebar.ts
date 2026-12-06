@@ -8,7 +8,7 @@
  *   - SiYuan Block-Capable Chat Textbox at the bottom (`SiYuanBlockInput` using `.protyle-wysiwyg` & `Lute`)
  */
 
-import { showMessage, type App } from "siyuan";
+import { Menu, showMessage, type App } from "siyuan";
 import type { SessionRunner } from "./agent/session-runner";
 import {
     derivedNodeStatus,
@@ -1957,6 +1957,7 @@ export class SidebarView {
 
         this.bindSelectionBarEvents();
         this.bindLatexCopyHandler();
+        this.bindChatContextMenu();
         this.bindSideNoteEvents();
     }
 
@@ -2054,7 +2055,7 @@ export class SidebarView {
     }
 
     private bindLatexCopyHandler(): void {
-        this.streamEl.addEventListener("copy", (ev: ClipboardEvent) => {
+        const handleCopy = (container: HTMLElement) => (ev: ClipboardEvent) => {
             const sel = window.getSelection();
             if (!sel || sel.isCollapsed || sel.rangeCount === 0 || !ev.clipboardData) return;
             const range = sel.getRangeAt(0);
@@ -2062,14 +2063,55 @@ export class SidebarView {
                 range.commonAncestorContainer.nodeType === Node.ELEMENT_NODE
                     ? (range.commonAncestorContainer as HTMLElement)
                     : range.commonAncestorContainer.parentElement;
-            if (!ancestorEl || !this.streamEl.contains(ancestorEl)) return;
+            if (!ancestorEl || !container.contains(ancestorEl)) return;
 
             const { text, hasMath } = this.extractLatexAwareText(range, true);
             if (!hasMath || !text) return;
 
             ev.preventDefault();
             ev.clipboardData.setData("text/plain", text);
-        });
+        };
+        this.streamEl.addEventListener("copy", handleCopy(this.streamEl));
+        this.sideAgentMsgsEl?.addEventListener("copy", handleCopy(this.sideAgentMsgsEl));
+    }
+
+    private bindChatContextMenu(): void {
+        const handleContextMenu = (container: HTMLElement) => (ev: MouseEvent) => {
+            const sel = window.getSelection();
+            if (!sel || sel.isCollapsed || sel.rangeCount === 0) return;
+
+            const range = sel.getRangeAt(0);
+            const ancestorEl =
+                range.commonAncestorContainer.nodeType === Node.ELEMENT_NODE
+                    ? (range.commonAncestorContainer as HTMLElement)
+                    : range.commonAncestorContainer.parentElement;
+            if (!ancestorEl || !container.contains(ancestorEl)) return;
+
+            // Don't hijack native input/textarea/Protyle editor context menus
+            if (ancestorEl.closest("input, textarea, .protyle-wysiwyg")) return;
+
+            const { text } = this.extractLatexAwareText(range, true);
+            const copyText = text || sel.toString();
+            if (!copyText) return;
+
+            ev.preventDefault();
+            ev.stopPropagation();
+
+            const menu = new Menu("lh-chat-selection-menu");
+            menu.addItem({
+                icon: "iconCopy",
+                label: "Copy",
+                click: () => {
+                    void this.copyTextToClipboard(copyText).then((ok) => {
+                        if (ok) showMessage("Copied", 1500, "info");
+                    });
+                },
+            });
+            menu.open({ x: ev.clientX, y: ev.clientY });
+        };
+
+        this.streamEl.addEventListener("contextmenu", handleContextMenu(this.streamEl));
+        this.sideAgentMsgsEl?.addEventListener("contextmenu", handleContextMenu(this.sideAgentMsgsEl));
     }
 
     private updateSelectionBar(): void {

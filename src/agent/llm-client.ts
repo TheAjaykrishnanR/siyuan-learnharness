@@ -690,6 +690,34 @@ function recoverTextToolCalls(
     return { cleanedText: cleaned.trim(), recovered };
 }
 
+const TEXT_TOOL_CALL_PREFIX = "[Assistant called tool";
+
+/**
+ * Strip complete and in-progress `[Assistant called tool ...]` text while streaming
+ * so raw JSON tool-call syntax never flashes in the UI before the final snapshot recovers it.
+ */
+function stripStreamingTextToolCalls(text: string): string {
+    let cleaned = text.includes(TEXT_TOOL_CALL_PREFIX)
+        ? recoverTextToolCalls(text).cleanedText
+        : text;
+
+    // Hide an in-progress `[Assistant called tool ...` tail that hasn't closed yet
+    const openIdx = cleaned.indexOf(TEXT_TOOL_CALL_PREFIX);
+    if (openIdx !== -1) {
+        cleaned = cleaned.slice(0, openIdx);
+    } else {
+        // Also hide a trailing partial prefix (e.g. "[Assis") so it never flickers token-by-token
+        const lastBracket = cleaned.lastIndexOf("[");
+        if (lastBracket !== -1) {
+            const tail = cleaned.slice(lastBracket);
+            if (tail.length < TEXT_TOOL_CALL_PREFIX.length && TEXT_TOOL_CALL_PREFIX.startsWith(tail)) {
+                cleaned = cleaned.slice(0, lastBracket);
+            }
+        }
+    }
+    return cleaned.trimEnd();
+}
+
 function buildAssistantSnapshot(
     messageId: string,
     config: ResolvedModelConfig,
@@ -702,13 +730,18 @@ function buildAssistantSnapshot(
     let finalTools = toolCalls;
     let finalStopReason = stopReason;
 
-    // On final snapshot, recover any plain-text `[Assistant called tool ...]` blocks if no structured tool calls were emitted
-    if (stopReason !== undefined && !finalTools.some((tc) => Boolean(tc.name)) && finalText.includes("[Assistant called tool")) {
-        const { cleanedText, recovered } = recoverTextToolCalls(finalText);
-        if (recovered.length > 0) {
-            finalText = cleanedText;
-            finalTools = recovered;
-            finalStopReason = "toolUse";
+    if (!finalTools.some((tc) => Boolean(tc.name))) {
+        if (stopReason !== undefined && finalText.includes(TEXT_TOOL_CALL_PREFIX)) {
+            // On final snapshot, recover any plain-text `[Assistant called tool ...]` blocks
+            const { cleanedText, recovered } = recoverTextToolCalls(finalText);
+            if (recovered.length > 0) {
+                finalText = cleanedText;
+                finalTools = recovered;
+                finalStopReason = "toolUse";
+            }
+        } else if (stopReason === undefined && finalText.includes("[")) {
+            // While streaming, suppress complete or partial `[Assistant called tool ...` blocks
+            finalText = stripStreamingTextToolCalls(finalText);
         }
     }
 
