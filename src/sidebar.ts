@@ -181,7 +181,7 @@ export class SidebarView {
         if (existing.length > 0) {
             this.activeChatId = existing[0]!.id;
         } else {
-            const created = this.stores.chatStore.createChat({ title: "New Chat", kind: "teach" });
+            const created = this.stores.createEphemeralChat({ title: "New Chat", kind: "teach" });
             this.activeChatId = created.id;
         }
 
@@ -200,6 +200,20 @@ export class SidebarView {
             }
 
             // scope === "chats" | "all"
+            if (!this.activeChatId || !this.stores.peekChat(this.activeChatId)) {
+                const chats = this.stores.chatStore.listChats();
+                this.activeChatId = chats[0]?.id ?? this.stores.createEphemeralChat({ title: "New Chat", kind: "teach" }).id;
+            } else if (ev.scope === "all") {
+                // If an empty startup placeholder was active and real synced chats just arrived, switch to the latest one
+                const cur = this.stores.peekChat(this.activeChatId);
+                if (cur && cur.messages.length === 0 && cur.title === "New Chat") {
+                    const real = this.stores.chatStore.listChats().find((c) => c.id !== cur.id && c.messageCount > 0);
+                    if (real) {
+                        this.activeChatId = real.id;
+                        this.stores.chatStore.deleteChat(cur.id);
+                    }
+                }
+            }
             this.renderHeaderSelect();
             if (this.viewMode === "graph") {
                 this.graphView?.refresh();

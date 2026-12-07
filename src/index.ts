@@ -28,6 +28,12 @@ export default class LearnHarnessPlugin extends Plugin {
     private boundDocTreeMenu = this.onDocTreeMenu.bind(this);
     private boundEditorTitleMenu = this.onEditorTitleMenu.bind(this);
     private boundBlockIconMenu = this.onBlockIconMenu.bind(this);
+    private boundSyncStart = () => {
+        void this.stores?.prepareForSync();
+    };
+    private boundSyncEnd = () => {
+        void this.stores?.reconcileAfterSync();
+    };
 
     private hoverLearnBtn?: HTMLButtonElement;
     private hoveredBlockEl: HTMLElement | null = null;
@@ -81,10 +87,12 @@ export default class LearnHarnessPlugin extends Plugin {
             },
         });
 
-        // 3. Register Document Tree, Editor Title, and Block Gutter Context Menus
+        // 3. Register Document Tree, Editor Title, Block Gutter, and Sync Lifecycle Events
         this.eventBus.on("open-menu-doctree", this.boundDocTreeMenu);
         this.eventBus.on("click-editortitleicon", this.boundEditorTitleMenu);
         this.eventBus.on("click-blockicon", this.boundBlockIconMenu);
+        this.eventBus.on("sync-start", this.boundSyncStart);
+        this.eventBus.on("sync-end", this.boundSyncEnd);
 
         // 4. Mount 1-click floating bulb button on hovered Protyle blocks
         this.mountBlockHoverButton();
@@ -97,6 +105,8 @@ export default class LearnHarnessPlugin extends Plugin {
         this.eventBus.off("open-menu-doctree", this.boundDocTreeMenu);
         this.eventBus.off("click-editortitleicon", this.boundEditorTitleMenu);
         this.eventBus.off("click-blockicon", this.boundBlockIconMenu);
+        this.eventBus.off("sync-start", this.boundSyncStart);
+        this.eventBus.off("sync-end", this.boundSyncEnd);
         this.unmountBlockHoverButton();
         this.sidebarView?.destroy();
         void this.stores.flushAll();
