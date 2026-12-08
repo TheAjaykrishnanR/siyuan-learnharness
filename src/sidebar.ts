@@ -49,6 +49,7 @@ import type { SiYuanHarnessStores } from "./store/siyuan-store";
 import { KnowledgeGraphView } from "./ui/graph-view";
 import { localStt } from "./ui/local-stt";
 import { escapeHtml, renderInlineMarkdown, renderMarkdown } from "./ui/markdown";
+import { cleanupVisuals, hydrateVisuals } from "./ui/visuals";
 import { SiYuanBlockInput, SiYuanMiniEditor, type ModelPickerGroup } from "./ui/siyuan-block-input";
 
 const ICON = {
@@ -340,6 +341,7 @@ export class SidebarView {
             this.boundFreehandMessageListener = undefined;
         }
         this.destroyQuestionMiniEditors();
+        cleanupVisuals(this.rootElement);
         this.blockInput?.destroy();
         this.graphView?.destroy();
     }
@@ -984,6 +986,7 @@ export class SidebarView {
     private renderTranscript(): void {
         const chat = this.peekActiveChat();
         const transcriptEl = this.rootElement.querySelector(".lh-transcript") as HTMLElement;
+        cleanupVisuals(transcriptEl);
         if (!chat) {
             transcriptEl.innerHTML = "";
             return;
@@ -1119,6 +1122,7 @@ export class SidebarView {
 
         transcriptEl.innerHTML = blocksHtml.join("\n");
         this.decorateAssistantBlocks(transcriptEl, chat);
+        hydrateVisuals(transcriptEl);
         this.syncScrollDownButton();
     }
 
@@ -1289,6 +1293,7 @@ export class SidebarView {
     }
 
     private renderStreamingSlot(): void {
+        cleanupVisuals(this.streamingSlotEl);
         if (!this.activeChatId) {
             this.streamingSlotEl.innerHTML = "";
             return;
@@ -1321,11 +1326,13 @@ export class SidebarView {
         }
 
         this.streamingSlotEl.innerHTML = `<div class="lh-msg lh-msg--assistant">${parts.join("\n")}</div>`;
+        hydrateVisuals(this.streamingSlotEl);
         this.syncScrollDownButton();
     }
 
     private renderQuestionCard(): void {
         this.destroyQuestionMiniEditors();
+        cleanupVisuals(this.questionSlotEl);
         const chat = this.peekActiveChat();
         if (!chat) {
             this.questionSlotEl.innerHTML = "";
@@ -1531,6 +1538,7 @@ export class SidebarView {
                 draft.otherText = otherEl.value;
                 draft.otherSelected = true;
             });
+            hydrateVisuals(this.questionSlotEl);
             this.syncScrollDownButton();
             return;
         }
@@ -1547,6 +1555,7 @@ export class SidebarView {
                     </div>
                 </div>
             `;
+            hydrateVisuals(this.questionSlotEl);
             return;
         }
 
@@ -2601,11 +2610,13 @@ export class SidebarView {
         }
 
         // Settled or collapsed state changed: replace just this card
+        cleanupVisuals(existingEl);
         const tmp = document.createElement("div");
         tmp.innerHTML = this.renderSideNoteHtml(thread).trim();
         const replacement = tmp.firstElementChild;
         if (replacement) {
             existingEl.replaceWith(replacement);
+            hydrateVisuals(replacement as HTMLElement);
         }
         this.syncScrollDownButton();
     }
@@ -2828,7 +2839,9 @@ export class SidebarView {
             htmlParts.push(`<div class="lh-side-agent__error">${escapeHtml(st.error)}</div>`);
         }
 
+        cleanupVisuals(this.sideAgentMsgsEl);
         this.sideAgentMsgsEl.innerHTML = htmlParts.join("\n");
+        hydrateVisuals(this.sideAgentMsgsEl);
         this.sideAgentMsgsEl.scrollTop = this.sideAgentMsgsEl.scrollHeight;
     }
 

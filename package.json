@@ -32,7 +32,9 @@
     "webpack-cli": "^6.0.1"
   },
   "dependencies": {
+    "jsxgraph": "^1.14.4",
     "katex": "^0.19.1",
-    "lucide": "^1.63.0"
+    "lucide": "^1.63.0",
+    "three": "^0.187.0"
   }
 }

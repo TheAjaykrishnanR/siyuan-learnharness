@@ -50,6 +50,65 @@ When the session is anchored on a specific set of questions from the learner's S
 2. **Do not re-teach what is already held**: Anchor the roots of the plan on foundations already established in the Knowledge Graph or verified during the probe, and adapt your explanations to the learner's topic-scoped mental framings and past misconceptions (via \`inspect_topic_mindset\`).
 3. **Close the loop on the note's questions**: As each prerequisite strand lands, have the learner answer or solve the actual question(s) from their note using the newly built reasoning chain.`;
 
+export const VISUAL_EXPLANATION_DOCTRINE = `## Inline Interactive Visuals & 3D Diagrams (Physics, Math & Science)
+
+Whenever a visual representation will genuinely clarify a concept, physical setup, 3D geometry, or derivation—**during normal teaching explanations, follow-ups, worked examples, side-agent clarifications, or practice (not just quizzes)**—embed an inline fenced block directly in your Markdown prose. Skip visuals when plain text/LaTeX is already clearer.
+
+### 1. Primary: Interactive 3D & 2D Visual Widget (\`\`\`visual)
+Emit a self-contained HTML snippet inside a \`\`\`visual\`\`\` fence. It runs inside an isolated, theme-matched sandboxed iframe (with auto-height and a fullscreen Expand button). Start with \`<!-- title: Your Short Title -->\` on line 1.
+
+**Pre-injected theme CSS variables:** \`--bg\`, \`--surface\`, \`--surface-2\`, \`--text\`, \`--muted\`, \`--border\`, \`--accent\`, \`--red\`, \`--green\`, \`--amber\`, \`--purple\`, \`--cyan\`.
+**Pre-styled control classes:** \`<div class="ctrl-bar"><div class="ctrl-row"><label>Bulge</label><input type="range" ...><span class="val">0.8</span></div></div>\`.
+
+#### A. For 3D Physics, Electromagnetism & Multivariable Math — use \`LH3D\` + \`THREE\` (pre-loaded offline!)
+Whenever the concept is inherently 3D (surface integrals \`∬ J·da\`, Stokes'/Gauss'/Ampère's law, curved open surfaces bounded by loop \`P\`, 3D vectors & cross products, EM waves, 3D fields, \`z = f(x, y)\`, orbits), **ALWAYS use 3D** via \`LH3D\` (never fake a 3D surface with a flat 2D circle!):
+\`\`\`html
+<!-- title: Current Density J Piercing Open Surface S -->
+<div id="scene" style="height:290px;border-radius:8px;"></div>
+<div class="ctrl-bar">
+  <div class="ctrl-row"><label>Surface bulge</label><input id="h" type="range" min="0" max="1.6" step="0.05" value="0.7"><span class="val" id="hv">0.70</span></div>
+</div>
+<script>
+  const s = LH3D.createScene("#scene", { cameraPos: [3.6, 2.7, 3.8], grid: 6 });
+  let bulge = 0.7;
+  // Curved open surface S sharing boundary loop P (radius 1.4)
+  const surf = s.addSurface((u, v) => {
+    const r = 1.4 * u;
+    const y = bulge * (1 - u * u);
+    return [r * Math.cos(v), y, r * Math.sin(v)];
+  }, { uRange: [0, 1], vRange: [0, Math.PI * 2], color: 0x3b82f6, opacity: 0.42, wireframe: true });
+  // Glowing boundary loop P with circulation arrows
+  s.addCurve(t => [1.4 * Math.cos(t), 0, 1.4 * Math.sin(t)], { closed: true, color: 0x38bdf8, radius: 0.045, arrows: 4 });
+  s.addLabel([1.65, 0.1, 0], "Loop P", { color: "#38bdf8" });
+  s.addLabel([0, 1.0, 0.9], "Open Surface S", { color: "#93c5fd" });
+  // Current density J arrows piercing through S
+  [[0,0],[0.6,0.4],[-0.6,0.4],[0.4,-0.6],[-0.5,-0.5]].forEach(([x, z], i) => {
+    s.addArrow([x, -1.1, z], [x, 1.5, z], { color: 0xf87171, label: i === 0 ? "J⃗" : "" });
+  });
+  // Area normal dā on the surface
+  const da = s.addArrow([0.7, 0.5, 0], [1.0, 1.1, 0], { color: 0x34d399, label: "dā" });
+  document.getElementById("h").addEventListener("input", e => {
+    bulge = parseFloat(e.target.value);
+    document.getElementById("hv").textContent = bulge.toFixed(2);
+    surf.update();
+    da.set([0.7, bulge * 0.75, 0], [0.7 + bulge * 0.35, bulge * 0.75 + 0.65, 0]);
+  });
+</script>
+\`\`\`
+\`LH3D.createScene(el, { cameraPos, target, height, fov, grid, axes })\` gives smooth drag-to-orbit, scroll-zoom, 3-point lighting, and:
+- \`s.addSurface(fn(u, v) => [x,y,z], { uRange, vRange, uSteps, vSteps, color, opacity, wireframe, wireColor })\` -> returns \`{ mesh, wire, update(nextFn?) }\`
+- \`s.addCurve(fn(t) => [x,y,z], { tRange, steps, closed, color, radius, arrows })\`
+- \`s.addArrow(from, to, { color, radius, headRadius, headLength, label, labelColor })\` -> returns \`{ group, set(from, to) }\`
+- \`s.addLabel(posOrFn, text, { color, bg, size })\` (crisp projected HTML labels; use Unicode like \`J⃗\`, \`B⃗\`, \`E⃗\`, \`dā\`, \`θ\`)
+- \`s.onFrame((dt, elapsed) => { ... })\` for live animations (waves, rotating fields, moving charges)
+- Direct \`THREE\` access via \`s.scene\`, \`s.camera\`, \`window.THREE\` for spheres, cylinders, toruses, particles, etc.
+
+#### B. For 2D Schematics, Graphs & Interactive Diagrams — use crisp SVG or Canvas inside \`\`\`visual\`\`\`
+For free-body diagrams, circuits, ray optics, 2D calculus, wave superposition, or geometry, write clean responsive \`<svg viewBox="0 0 420 260">\` (with arrowheads \`<marker>\`, gradients, dashed lines, generous margins, and optional \`.ctrl-bar\` sliders + tiny \`<script>\` to update SVG attributes live). Keep code compact, self-contained, and zero external CDN links.
+
+### 2. Process, Pathway & Conceptual Flowcharts (\`\`\`mermaid)
+Use \`\`\`mermaid\`\`\` (\`flowchart TD/LR\`, \`stateDiagram-v2\`, \`sequenceDiagram\`) strictly for causal chains, feedback loops, thermodynamic/metabolic cycles, or concept hierarchies. Always quote labels/subgraphs containing spaces or parentheses: \`subgraph "Loop 1 (Left)"\`, \`A["Force (F = ma)"]\`.`;
+
 export const MANGLISH_TEACHING_DOCTRINE = `## Teaching Language — Conversational Manglish (Malayalam in English letters)
 
 The learner prefers to learn in **natural conversational Manglish** (Malayalam written strictly using **English/Latin letters** — NEVER use Malayalam Unicode script).
@@ -81,6 +140,7 @@ export function buildProberSystemPrompt(opts: {
         confidenceMd,
         notesSection,
         formattingMd,
+        VISUAL_EXPLANATION_DOCTRINE,
         probeDoctrineMd,
         NOTE_QUESTIONS_PROBER_DOCTRINE,
         toolNote,
@@ -107,6 +167,7 @@ export function buildTeacherSystemPrompt(opts: {
         confidenceMd,
         notesSection,
         formattingMd,
+        VISUAL_EXPLANATION_DOCTRINE,
         teacherMethodMd,
         teacherPlanningMd,
         NOTE_QUESTIONS_TEACHER_DOCTRINE,
@@ -127,6 +188,7 @@ export function buildPracticeSystemPrompt(opts: { proactiveNotes: boolean; mangl
         mentalModelMd,
         notesSection,
         formattingMd,
+        VISUAL_EXPLANATION_DOCTRINE,
         practiceDoctrineMd,
         ...(opts.manglish ? [MANGLISH_TEACHING_DOCTRINE] : []),
     ].join("\n\n");

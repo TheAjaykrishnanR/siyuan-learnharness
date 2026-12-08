@@ -43,6 +43,7 @@ import {
     buildProberSystemPrompt,
     buildTeacherSystemPrompt,
     MANGLISH_TEACHING_DOCTRINE,
+    VISUAL_EXPLANATION_DOCTRINE,
 } from "./prompts";
 import {
     createPracticeToolSet,
@@ -285,6 +286,8 @@ export class SessionRunner {
                 parts.push(`\n## Recent Main Session Transcript\n${transcriptLines.join("\n")}`);
             }
         }
+
+        parts.push(`\n${VISUAL_EXPLANATION_DOCTRINE}`);
 
         if (settings.teachInManglish) {
             parts.push(`\n${MANGLISH_TEACHING_DOCTRINE}`);
@@ -574,9 +577,11 @@ export class SessionRunner {
         try {
             const settings = this.deps.settingsStore.get();
             const config = resolveModelConfig(settings, record.settings);
-            const sideNoteSystemPrompt = settings.teachInManglish
-                ? `${SIDENOTE_SYSTEM_PROMPT}\n\n${MANGLISH_TEACHING_DOCTRINE}`
-                : SIDENOTE_SYSTEM_PROMPT;
+            const sideNoteSystemPrompt = [
+                SIDENOTE_SYSTEM_PROMPT,
+                VISUAL_EXPLANATION_DOCTRINE,
+                ...(settings.teachInManglish ? [MANGLISH_TEACHING_DOCTRINE] : []),
+            ].join("\n\n");
             const replyMsg = await streamModelStep({
                 config,
                 systemPrompt: sideNoteSystemPrompt,

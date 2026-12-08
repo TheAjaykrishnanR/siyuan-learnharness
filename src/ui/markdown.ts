@@ -227,11 +227,62 @@ function extractMathPlaceholders(
     return { text: work, restore };
 }
 
+function encodeUtf8Base64(raw: string): string {
+    try {
+        const bytes = new TextEncoder().encode(raw);
+        let bin = "";
+        for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]!);
+        return btoa(bin);
+    } catch {
+        return "";
+    }
+}
+
+function extractVisualPlaceholders(input: string): { text: string; restore: (html: string) => string } {
+    const stash: string[] = [];
+
+    // 1. Completed ```visual ... ```, ```mathboard ... ```, or ```mermaid ... ``` fenced blocks
+    let work = input.replace(
+        /^[ \t]*```(visual|mathboard|mermaid)[ \t]*\r?\n([\s\S]*?)^[ \t]*```[ \t]*$/gim,
+        (_m, rawKind: string, body: string) => {
+            const kind = rawKind.toLowerCase();
+            const trimmed = body.trim();
+            if (!trimmed) return "";
+            const idx = stash.length;
+            const encoded = encodeUtf8Base64(trimmed);
+            stash.push(
+                `<div class="lh-visual-mount" data-visual-kind="${escapeHtml(kind)}" data-visual-spec="${escapeHtml(
+                    encoded,
+                )}"><div class="lh-visual-pending">Rendering ${kind === "mermaid" ? "diagram" : "interactive visual"}…</div></div>`,
+            );
+            return `\n@@LHVISUAL${idx}@@\n`;
+        },
+    );
+
+    // 2. Unclosed trailing ```visual, ```mathboard, or ```mermaid fence during live streaming
+    work = work.replace(/^[ \t]*```(visual|mathboard|mermaid)[ \t]*\r?\n[\s\S]*$/im, (_m, rawKind: string) => {
+        const kind = rawKind.toLowerCase();
+        const idx = stash.length;
+        stash.push(
+            `<div class="lh-visual-pending">Building ${kind === "mermaid" ? "diagram" : "interactive visual"}…</div>`,
+        );
+        return `\n@@LHVISUAL${idx}@@\n`;
+    });
+
+    const restore = (html: string): string =>
+        html
+            .replace(/<p>\s*@@LHVISUAL(\d+)@@\s*<\/p>/g, (_m, idx) => stash[Number(idx)] ?? "")
+            .replace(/@@LHVISUAL(\d+)@@/g, (_m, idx) => stash[Number(idx)] ?? "");
+
+    return { text: work, restore };
+}
+
 /** Render markdown + LaTeX text to HTML suitable for `.b3-typography` inside SiYuan. */
 export function renderMarkdown(md: string): string {
     if (!md || !md.trim()) return "";
 
-    const { text: mathProtected, restore: restoreMath } = extractMathPlaceholders(md);
+    const { text: visualProtected, restore: restoreVisuals } = extractVisualPlaceholders(md);
+    const { text: mathProtected, restore: restoreMath } = extractMathPlaceholders(visualProtected);
 
     // Transform GitHub-style > [!IMPORTANT] / > [!NOTE] callouts into styled callout blocks before rendering
     const processed = mathProtected.replace(
@@ -266,7 +317,7 @@ export function renderMarkdown(md: string): string {
     const lute = getLute();
     if (lute && typeof lute.Md2HTML === "function") {
         try {
-            return fixAssetImgSrc(restoreMath(lute.Md2HTML(withBlockRefs)));
+            return restoreVisuals(fixAssetImgSrc(restoreMath(lute.Md2HTML(withBlockRefs))));
         } catch {
             // Fall through to lightweight fallback
         }
@@ -284,7 +335,7 @@ export function renderMarkdown(md: string): string {
             return `<p>${escaped}</p>`;
         })
         .join("\n");
-    return fixAssetImgSrc(restoreMath(fallbackHtml));
+    return restoreVisuals(fixAssetImgSrc(restoreMath(fallbackHtml)));
 }
 
 /**

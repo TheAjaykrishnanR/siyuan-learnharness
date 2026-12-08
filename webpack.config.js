@@ -62,7 +62,7 @@ module.exports = (env, argv) => {
         );
     }
 
-    return {
+    const mainConfig = {
         mode: argv.mode || "development",
         watch: !production,
         devtool: production ? false : "eval-source-map",
@@ -124,4 +124,43 @@ module.exports = (env, argv) => {
         },
         plugins,
     };
+
+    const threeRuntimeConfig = {
+        mode: argv.mode || "development",
+        watch: !production,
+        devtool: false,
+        entry: {
+            [production ? "dist/visuals/three.bundle" : "visuals/three.bundle"]: "./src/visuals/three-entry.ts",
+        },
+        output: {
+            filename: "[name].js",
+            path: path.resolve(__dirname),
+            iife: true,
+        },
+        optimization: {
+            minimize: production,
+            minimizer: [new EsbuildPlugin()],
+        },
+        resolve: {
+            extensions: [".ts", ".js"],
+        },
+        module: {
+            rules: [
+                {
+                    test: /\.ts$/,
+                    include: [path.resolve(__dirname, "src")],
+                    use: [
+                        {
+                            loader: "esbuild-loader",
+                            options: {
+                                target: "es2020",
+                            },
+                        },
+                    ],
+                },
+            ],
+        },
+    };
+
+    return [mainConfig, threeRuntimeConfig];
 };
