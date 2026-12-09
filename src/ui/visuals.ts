@@ -16,7 +16,7 @@
 import JXG from "jsxgraph";
 import { showMessage } from "siyuan";
 import { insertMarkdownAtCursor } from "../siyuan/client";
-import { escapeHtml } from "./markdown";
+import { escapeHtml, renderMarkdown, splitMarkdownVisualSegments } from "./markdown";
 import { extractVisualTitle, mountSandboxedVisual } from "./visual-iframe";
 
 // ─── Safe Recursive-Descent Math Expression Evaluator ───────────────────────
@@ -512,20 +512,99 @@ interface VisualCleanupHandle {
 
 const activeHandles = new WeakMap<HTMLElement, VisualCleanupHandle>();
 
+function disposeVisualMount(el: HTMLElement): void {
+    const handle = activeHandles.get(el);
+    if (handle) {
+        try {
+            handle.dispose();
+        } catch {
+            // ignore
+        }
+        activeHandles.delete(el);
+    }
+    delete el.dataset.hydrated;
+}
+
 export function cleanupVisuals(root: ParentNode): void {
     const mounts = root.querySelectorAll<HTMLElement>(".lh-visual-mount[data-hydrated='1']");
-    mounts.forEach((el) => {
-        const handle = activeHandles.get(el);
-        if (handle) {
-            try {
-                handle.dispose();
-            } catch {
-                // ignore
-            }
-            activeHandles.delete(el);
+    mounts.forEach((el) => disposeVisualMount(el));
+}
+
+/**
+ * Replace `container.innerHTML` while preserving already-hydrated non-iframe visuals
+ * (Mermaid SVGs & JSXGraph boards) whose spec hasn't changed, and cleanly disposing removed ones.
+ */
+export function replaceHtmlPreservingVisuals(container: HTMLElement, nextHtml: string): void {
+    const preserved = new Map<string, HTMLElement[]>();
+    const existing = container.querySelectorAll<HTMLElement>(".lh-visual-mount[data-hydrated='1']");
+    existing.forEach((el) => {
+        const kind = el.dataset.visualKind ?? "";
+        // Note: re-attaching an <iframe> reloads it in Chromium, so only preserve non-iframe mounts here;
+        // callers avoid replacing containers that hold live iframes via incremental patching.
+        if (kind === "visual") {
+            disposeVisualMount(el);
+            return;
         }
-        delete el.dataset.hydrated;
+        const key = `${kind}:${el.dataset.visualSpec ?? ""}`;
+        const list = preserved.get(key) ?? [];
+        list.push(el);
+        preserved.set(key, list);
+        el.remove();
     });
+
+    container.innerHTML = nextHtml;
+
+    const placeholders = container.querySelectorAll<HTMLElement>(".lh-visual-mount:not([data-hydrated='1'])");
+    placeholders.forEach((ph) => {
+        const key = `${ph.dataset.visualKind ?? ""}:${ph.dataset.visualSpec ?? ""}`;
+        const list = preserved.get(key);
+        const match = list?.shift();
+        if (match) {
+            ph.replaceWith(match);
+        }
+    });
+
+    // Dispose any preserved visuals that were no longer present in nextHtml
+    preserved.forEach((list) => {
+        list.forEach((el) => disposeVisualMount(el));
+    });
+
+    hydrateVisuals(container);
+}
+
+/**
+ * Incrementally render streaming Markdown into `container` without tearing down
+ * already-completed visual blocks (3D iframes, Mermaid SVGs, JSXGraph boards)
+ * as subsequent prose tokens stream in underneath them.
+ */
+export function patchStreamingMarkdown(container: HTMLElement, md: string): void {
+    const segments = splitMarkdownVisualSegments(md);
+    // Remove excess trailing children if stream shrank/reset
+    while (container.children.length > segments.length) {
+        const last = container.lastElementChild as HTMLElement | null;
+        if (!last) break;
+        cleanupVisuals(last);
+        last.remove();
+    }
+
+    for (let i = 0; i < segments.length; i++) {
+        const seg = segments[i]!;
+        let child = container.children[i] as HTMLElement | undefined;
+        if (child && child.dataset.segKind === seg.kind && child.dataset.segRaw === seg.raw) {
+            continue;
+        }
+        if (!child) {
+            child = document.createElement("div");
+            child.className = "lh-stream-seg";
+            container.appendChild(child);
+        } else {
+            cleanupVisuals(child);
+        }
+        child.dataset.segKind = seg.kind;
+        child.dataset.segRaw = seg.raw;
+        child.innerHTML = renderMarkdown(seg.raw);
+        hydrateVisuals(child);
+    }
 }
 
 // ─── Mermaid Dynamic Loader (uses SiYuan's built-in Mermaid bundle) ─────────

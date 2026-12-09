@@ -277,6 +277,55 @@ function extractVisualPlaceholders(input: string): { text: string; restore: (htm
     return { text: work, restore };
 }
 
+function mdFragmentToHtml(fragment: string): string {
+    const lute = getLute();
+    if (lute && typeof lute.Md2HTML === "function") {
+        try {
+            return lute.Md2HTML(fragment);
+        } catch {
+            // Fall through to lightweight fallback
+        }
+    }
+    const paragraphs = fragment.split(/\n{2,}/);
+    return paragraphs
+        .map((p) => {
+            if (p.trim().startsWith("@@LHCALLOUT") || p.trim().startsWith("@@LHVISUAL")) return p;
+            const escaped = escapeHtml(p)
+                .replace(/\*\*([\s\S]+?)\*\*/g, "<strong>$1</strong>")
+                .replace(/(^|[^*])\*([^*\n]+)\*/g, "$1<em>$2</em>")
+                .replace(/`([^`]+)`/g, "<code>$1</code>")
+                .replace(/\n/g, "<br>");
+            return `<p>${escaped}</p>`;
+        })
+        .join("\n");
+}
+
+/**
+ * Split Markdown into alternating prose segments and completed visual fenced blocks
+ * (`visual`, `mathboard`, `mermaid`) so streaming renderers can patch only the trailing
+ * prose segment without tearing down already-mounted 3D iframes or diagrams.
+ */
+export function splitMarkdownVisualSegments(md: string): Array<{ kind: "prose" | "visual"; raw: string }> {
+    if (!md) return [];
+    const re = /^[ \t]*```(?:visual|mathboard|mermaid)[ \t]*\r?\n[\s\S]*?^[ \t]*```[ \t]*$/gim;
+    const out: Array<{ kind: "prose" | "visual"; raw: string }> = [];
+    let last = 0;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(md)) !== null) {
+        if (m.index > last) {
+            const prose = md.slice(last, m.index);
+            if (prose.trim()) out.push({ kind: "prose", raw: prose });
+        }
+        out.push({ kind: "visual", raw: m[0] });
+        last = m.index + m[0].length;
+    }
+    if (last < md.length) {
+        const tail = md.slice(last);
+        if (tail.trim()) out.push({ kind: "prose", raw: tail });
+    }
+    return out;
+}
+
 /** Render markdown + LaTeX text to HTML suitable for `.b3-typography` inside SiYuan. */
 export function renderMarkdown(md: string): string {
     if (!md || !md.trim()) return "";
@@ -284,22 +333,9 @@ export function renderMarkdown(md: string): string {
     const { text: visualProtected, restore: restoreVisuals } = extractVisualPlaceholders(md);
     const { text: mathProtected, restore: restoreMath } = extractMathPlaceholders(visualProtected);
 
-    // Transform GitHub-style > [!IMPORTANT] / > [!NOTE] callouts into styled callout blocks before rendering
-    const processed = mathProtected.replace(
-        /^>\s*\[!(IMPORTANT|NOTE|TIP|WARNING|CAUTION)\]\s*\n((?:>.*(?:\n|$))*)/gm,
-        (_match, kind, body) => {
-            const cleanBody = String(body)
-                .replace(/^>\s?/gm, "")
-                .trim();
-            return `\n<div class="lh-callout lh-callout--${String(kind).toLowerCase()}"><div class="lh-callout__title">${escapeHtml(
-                kind,
-            )}</div><div class="lh-callout__body">${escapeHtml(cleanBody)}</div></div>\n`;
-        },
-    );
-
     // Transform SiYuan block references ((id "anchor")) / ((id 'anchor')) / ((id)) into interactive glass pills
     const docIconSvg = `<svg class="lh-svg-icon" viewBox="0 0 24 24" width="12" height="12"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>`;
-    const withBlockRefs = processed.replace(
+    const withBlockRefs = mathProtected.replace(
         /\(\((\d{14}-[a-z0-9]{7})(?:\s+(?:"([^"]+)"|'([^']+)'))?\)\)/gi,
         (_m, blockId, dqAnchor, sqAnchor) => {
             const label = dqAnchor || sqAnchor || blockId;
@@ -311,31 +347,35 @@ export function renderMarkdown(md: string): string {
         },
     );
 
+    // Transform GitHub-style > [!IMPORTANT] / > [!NOTE] callouts and render full Markdown inside their bodies
+    const calloutStash: string[] = [];
+    const processed = withBlockRefs.replace(
+        /^>[ \t]*\[!(IMPORTANT|NOTE|TIP|WARNING|CAUTION)\][ \t]*\r?\n((?:>.*(?:\r?\n|$))*)/gm,
+        (_match, kind: string, body: string) => {
+            const cleanBody = String(body)
+                .replace(/^>[ \t]?/gm, "")
+                .trim();
+            const renderedBody = mdFragmentToHtml(cleanBody);
+            const idx = calloutStash.length;
+            calloutStash.push(
+                `<div class="lh-callout lh-callout--${kind.toLowerCase()}"><div class="lh-callout__title">${escapeHtml(
+                    kind,
+                )}</div><div class="lh-callout__body">${renderedBody}</div></div>`,
+            );
+            return `\n@@LHCALLOUT${idx}@@\n`;
+        },
+    );
+
     const fixAssetImgSrc = (html: string): string =>
         html.replace(/(<img\b[^>]*\bsrc=["'])(?:\.\/)?(assets\/[^"']+["'])/gi, "$1/$2");
 
-    const lute = getLute();
-    if (lute && typeof lute.Md2HTML === "function") {
-        try {
-            return restoreVisuals(fixAssetImgSrc(restoreMath(lute.Md2HTML(withBlockRefs))));
-        } catch {
-            // Fall through to lightweight fallback
-        }
-    }
+    const restoreCallouts = (html: string): string =>
+        html
+            .replace(/<p>\s*@@LHCALLOUT(\d+)@@\s*<\/p>/g, (_m, idx) => calloutStash[Number(idx)] ?? "")
+            .replace(/@@LHCALLOUT(\d+)@@/g, (_m, idx) => calloutStash[Number(idx)] ?? "");
 
-    // Fallback formatter if Lute is unavailable
-    const paragraphs = withBlockRefs.split(/\n{2,}/);
-    const fallbackHtml = paragraphs
-        .map((p) => {
-            if (p.trim().startsWith('<div class="lh-callout')) return p;
-            const escaped = escapeHtml(p)
-                .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
-                .replace(/`([^`]+)`/g, "<code>$1</code>")
-                .replace(/\n/g, "<br>");
-            return `<p>${escaped}</p>`;
-        })
-        .join("\n");
-    return restoreVisuals(fixAssetImgSrc(restoreMath(fallbackHtml)));
+    const rendered = mdFragmentToHtml(processed);
+    return restoreVisuals(fixAssetImgSrc(restoreMath(restoreCallouts(rendered))));
 }
 
 /**
@@ -348,7 +388,8 @@ export function renderInlineMarkdown(text: string): string {
     const singleLine = text.replace(/\s+/g, " ").trim();
     const { text: mathProtected, restore: restoreMath } = extractMathPlaceholders(singleLine, true);
     const formatted = escapeHtml(mathProtected)
-        .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
+        .replace(/\*\*([\s\S]+?)\*\*/g, "<strong>$1</strong>")
+        .replace(/(^|[^*])\*([^*\n]+)\*/g, "$1<em>$2</em>")
         .replace(/`([^`]+)`/g, "<code>$1</code>");
     return `<span class="lh-inline-prose">${restoreMath(formatted)}</span>`;
 }

@@ -432,7 +432,7 @@ export class SessionRunner {
         if (!record?.sideNotes) return;
         record.sideNotes = record.sideNotes.filter((t) => t.id !== threadId);
         this.deps.chatStore.saveChat(record);
-        this.emit(chatId);
+        this.emitSideNote(chatId, threadId);
     }
 
     /** Create an empty inline side-note drawer anchored to a block so the learner can type a custom question. */
@@ -458,7 +458,7 @@ export class SessionRunner {
         };
         record.sideNotes.push(thread);
         this.deps.chatStore.saveChat(record);
-        this.emit(opts.chatId);
+        this.emitSideNote(opts.chatId, thread.id);
         return thread.id;
     }
 

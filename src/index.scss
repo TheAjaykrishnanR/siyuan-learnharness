@@ -3033,6 +3033,15 @@
         color: var(--b3-theme-primary);
         margin-bottom: 4px;
     }
+
+    &__body {
+        > p:first-child {
+            margin-top: 0;
+        }
+        > p:last-child {
+            margin-bottom: 0;
+        }
+    }
 }
 
 /* Neatly Organized Settings Pane */
@@ -3705,6 +3714,17 @@
 
     &.fn__none {
         display: none !important;
+    }
+}
+
+.lh-side-agent__history,
+.lh-side-agent__live {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+
+    &:empty {
+        display: none;
     }
 }
 

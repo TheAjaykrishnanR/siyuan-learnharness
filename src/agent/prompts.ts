@@ -54,6 +54,8 @@ export const VISUAL_EXPLANATION_DOCTRINE = `## Inline Interactive Visuals & 3D D
 
 Whenever a visual representation will genuinely clarify a concept, physical setup, 3D geometry, or derivation—**during normal teaching explanations, follow-ups, worked examples, side-agent clarifications, or practice (not just quizzes)**—embed an inline fenced block directly in your Markdown prose. Skip visuals when plain text/LaTeX is already clearer.
 
+**STRICT RULE — NO ASCII ART DIAGRAMS:** NEVER draw ASCII-art or plain-text sketches inside code blocks (e.g. \`Wire ----[ Plate 1 ]  [ Plate 2 ]----\`, \`--->\`, or box-drawing characters). Any time you want to sketch a physical setup (like a charging capacitor, Amperian loop, circuit, lens, incline, or field), **ALWAYS** use a \`\`\`visual\`\`\` block (3D \`LH3D\` for 3D setups like a charging capacitor + Amperian loop + bulging surface, or crisp 2D \`<svg>\` for 2D schematics) instead!
+
 ### 1. Primary: Interactive 3D & 2D Visual Widget (\`\`\`visual)
 Emit a self-contained HTML snippet inside a \`\`\`visual\`\`\` fence. It runs inside an isolated, theme-matched sandboxed iframe (with auto-height and a fullscreen Expand button). Start with \`<!-- title: Your Short Title -->\` on line 1.
 

@@ -49,7 +49,7 @@ import type { SiYuanHarnessStores } from "./store/siyuan-store";
 import { KnowledgeGraphView } from "./ui/graph-view";
 import { localStt } from "./ui/local-stt";
 import { escapeHtml, renderInlineMarkdown, renderMarkdown } from "./ui/markdown";
-import { cleanupVisuals, hydrateVisuals } from "./ui/visuals";
+import { cleanupVisuals, hydrateVisuals, patchStreamingMarkdown } from "./ui/visuals";
 import { SiYuanBlockInput, SiYuanMiniEditor, type ModelPickerGroup } from "./ui/siyuan-block-input";
 
 const ICON = {
@@ -166,6 +166,14 @@ export class SidebarView {
     private unsubSideAgent: (() => void) | null = null;
     private lastRunnerBusy = false;
     private streamRenderRaf: number | null = null;
+    private sideNoteRafs = new Map<string, number>();
+
+    // Incremental render caches to prevent full-pane DOM nuking & visual flicker
+    private renderedTranscriptChatId: string | null = null;
+    private renderedPlanKey = "";
+    private renderedQuestionKey = "";
+    private renderedSideAgentChatId: string | null = null;
+    private renderedSideAgentCount = 0;
 
     constructor(
         rootElement: HTMLElement,
@@ -266,7 +274,24 @@ export class SidebarView {
         });
 
         this.unsubSideNote = this.runner.subscribeSideNote((changedChatId, threadId) => {
-            if (changedChatId === this.activeChatId && this.viewMode === "chat") {
+            if (changedChatId !== this.activeChatId || this.viewMode !== "chat") return;
+            const stream = this.runner.getSideNoteStream(threadId);
+            if (stream?.busy) {
+                if (!this.sideNoteRafs.has(threadId)) {
+                    const raf = requestAnimationFrame(() => {
+                        this.sideNoteRafs.delete(threadId);
+                        if (this.activeChatId === changedChatId && this.viewMode === "chat") {
+                            this.updateSideNoteInPlace(threadId);
+                        }
+                    });
+                    this.sideNoteRafs.set(threadId, raf);
+                }
+            } else {
+                const pendingRaf = this.sideNoteRafs.get(threadId);
+                if (pendingRaf !== undefined) {
+                    cancelAnimationFrame(pendingRaf);
+                    this.sideNoteRafs.delete(threadId);
+                }
                 this.updateSideNoteInPlace(threadId);
             }
         });
@@ -320,6 +345,10 @@ export class SidebarView {
             cancelAnimationFrame(this.sideAgentRaf);
             this.sideAgentRaf = null;
         }
+        for (const raf of this.sideNoteRafs.values()) {
+            cancelAnimationFrame(raf);
+        }
+        this.sideNoteRafs.clear();
         this.unsubStore?.();
         this.unsubRunner?.();
         this.unsubSideNote?.();
@@ -927,18 +956,26 @@ export class SidebarView {
     private renderPlanStrip(): void {
         if (this.viewMode !== "chat") {
             this.planStripEl.style.display = "none";
+            this.renderedPlanKey = "hidden";
             return;
         }
         const chat = this.peekActiveChat();
         const tree = chat?.tree;
         if (!chat || !tree || tree.nodes.length === 0) {
             this.planStripEl.style.display = "none";
-            this.planStripEl.innerHTML = "";
+            if (this.renderedPlanKey !== "empty") {
+                this.planStripEl.innerHTML = "";
+                this.renderedPlanKey = "empty";
+            }
             return;
         }
 
-        this.planStripEl.style.display = "block";
         const statuses = derivePlanStatusesLh(tree, chat.messages);
+        const planKey = `${chat.id}|${tree.version ?? 0}|${tree.nodes.length}|${statuses.current ?? ""}|${Array.from(statuses.visited).join(",")}|${this.planExpanded ? 1 : 0}`;
+        if (planKey === this.renderedPlanKey) return;
+        this.renderedPlanKey = planKey;
+
+        this.planStripEl.style.display = "block";
         let visitedCount = 0;
         let currentTitle = tree.nodes[0]?.title ?? "Plan";
 
@@ -986,13 +1023,19 @@ export class SidebarView {
     private renderTranscript(): void {
         const chat = this.peekActiveChat();
         const transcriptEl = this.rootElement.querySelector(".lh-transcript") as HTMLElement;
-        cleanupVisuals(transcriptEl);
         if (!chat) {
+            cleanupVisuals(transcriptEl);
             transcriptEl.innerHTML = "";
+            this.renderedTranscriptChatId = null;
             return;
         }
 
         if (chat.messages.length === 0) {
+            const emptySig = `empty:${chat.id}:${chat.kind ?? "teach"}`;
+            if (transcriptEl.dataset.emptySig === emptySig) return;
+            cleanupVisuals(transcriptEl);
+            this.renderedTranscriptChatId = chat.id;
+            transcriptEl.dataset.emptySig = emptySig;
             const isPractice = chat.kind === "practice";
             transcriptEl.innerHTML = `
                 <div class="lh-chat-empty">
@@ -1029,42 +1072,60 @@ export class SidebarView {
 
         const pendingQ = danglingQuestionOf(chat.messages);
         const activeProb = activeProblemOf(chat.messages);
-        const blocksHtml: string[] = [];
+        const pendingQId = pendingQ?.toolCallId ?? null;
+        const activeProbId = activeProb?.toolCallId ?? null;
+
+        interface RenderItem {
+            key: string;
+            sig: string;
+            isAssistant: boolean;
+            renderHtml: () => string;
+        }
+
+        const items: RenderItem[] = [];
 
         for (let i = 0; i < chat.messages.length; i++) {
             const m = chat.messages[i]!;
 
             if (m.role === "user") {
-                const imgsHtml =
-                    m.images && m.images.length > 0
-                        ? `<div class="lh-user-images">${m.images
-                              .map(
-                                  (img) =>
-                                      `<img class="lh-user-images__img" src="${escapeHtml(img.dataUrl)}" alt="${escapeHtml(img.path)}" title="${escapeHtml(img.path)}" />`,
-                              )
-                              .join("")}</div>`
-                        : "";
-                const filesHtml =
-                    m.files && m.files.length > 0
-                        ? `<div class="lh-user-files">${m.files
-                              .map(
-                                  (f) =>
-                                      `<span class="lh-user-files__chip" title="${escapeHtml(f.name)}">${ICON.doc}<span>${escapeHtml(f.name)}</span></span>`,
-                              )
-                              .join("")}</div>`
-                        : "";
-                const textHtml = m.content.trim() ? renderMarkdown(m.content) : "";
-                const timeStr = m.timestamp ? this.formatRelativeTime(m.timestamp) : "";
-                blocksHtml.push(`
-                    <div class="lh-msg lh-msg--user" data-msg-id="${escapeHtml(m.id)}">
-                        <div class="lh-msg__bubble b3-typography">${imgsHtml}${filesHtml}${textHtml}</div>
-                        <div class="lh-msg__meta">
-                            ${timeStr ? `<span class="lh-msg__time">${escapeHtml(timeStr)}</span>` : ""}
-                            <button type="button" class="lh-msg-action-btn" data-action="copy-user-msg" data-msg-id="${escapeHtml(m.id)}" title="Copy message" aria-label="Copy message">${ICON.copy}</button>
-                            <button type="button" class="lh-msg-action-btn" data-action="undo-user-msg" data-msg-id="${escapeHtml(m.id)}" title="Undo to here" aria-label="Undo to here">${ICON.undo}</button>
-                        </div>
-                    </div>
-                `);
+                const sig = `u:${m.content.length}:${m.images?.length ?? 0}:${m.files?.length ?? 0}:${m.timestamp ?? 0}`;
+                items.push({
+                    key: m.id,
+                    sig,
+                    isAssistant: false,
+                    renderHtml: () => {
+                        const imgsHtml =
+                            m.images && m.images.length > 0
+                                ? `<div class="lh-user-images">${m.images
+                                      .map(
+                                          (img) =>
+                                              `<img class="lh-user-images__img" src="${escapeHtml(img.dataUrl)}" alt="${escapeHtml(img.path)}" title="${escapeHtml(img.path)}" />`,
+                                      )
+                                      .join("")}</div>`
+                                : "";
+                        const filesHtml =
+                            m.files && m.files.length > 0
+                                ? `<div class="lh-user-files">${m.files
+                                      .map(
+                                          (f) =>
+                                              `<span class="lh-user-files__chip" title="${escapeHtml(f.name)}">${ICON.doc}<span>${escapeHtml(f.name)}</span></span>`,
+                                      )
+                                      .join("")}</div>`
+                                : "";
+                        const textHtml = m.content.trim() ? renderMarkdown(m.content) : "";
+                        const timeStr = m.timestamp ? this.formatRelativeTime(m.timestamp) : "";
+                        return `
+                            <div class="lh-msg lh-msg--user" data-msg-id="${escapeHtml(m.id)}">
+                                <div class="lh-msg__bubble b3-typography">${imgsHtml}${filesHtml}${textHtml}</div>
+                                <div class="lh-msg__meta">
+                                    ${timeStr ? `<span class="lh-msg__time">${escapeHtml(timeStr)}</span>` : ""}
+                                    <button type="button" class="lh-msg-action-btn" data-action="copy-user-msg" data-msg-id="${escapeHtml(m.id)}" title="Copy message" aria-label="Copy message">${ICON.copy}</button>
+                                    <button type="button" class="lh-msg-action-btn" data-action="undo-user-msg" data-msg-id="${escapeHtml(m.id)}" title="Undo to here" aria-label="Undo to here">${ICON.undo}</button>
+                                </div>
+                            </div>
+                        `;
+                    },
+                });
                 continue;
             }
 
@@ -1077,53 +1138,161 @@ export class SidebarView {
                         images?: Array<{ path: string; dataUrl: string }>;
                     };
                     if (details.docId) {
-                        const imgBadge =
-                            details.images && details.images.length > 0
-                                ? `<span class="lh-block-ref__meta">${ICON.image}${details.images.length}</span>`
-                                : "";
-                        blocksHtml.push(`
-                            <div class="lh-inline-note">
-                                <span class="lh-block-ref" data-action="open-siyuan-doc" data-doc-id="${escapeHtml(
-                                    details.docId,
-                                )}" data-block-ref-id="${escapeHtml(details.docId)}">${ICON.doc}<span>${escapeHtml(
-                            details.title || details.hPath || details.docId,
-                        )}</span>${imgBadge}</span>
-                            </div>
-                        `);
+                        const docId = details.docId;
+                        const sig = `nc:${docId}:${details.title ?? ""}:${details.images?.length ?? 0}`;
+                        items.push({
+                            key: m.id,
+                            sig,
+                            isAssistant: false,
+                            renderHtml: () => {
+                                const imgBadge =
+                                    details.images && details.images.length > 0
+                                        ? `<span class="lh-block-ref__meta">${ICON.image}${details.images.length}</span>`
+                                        : "";
+                                return `
+                                    <div class="lh-inline-note">
+                                        <span class="lh-block-ref" data-action="open-siyuan-doc" data-doc-id="${escapeHtml(
+                                            docId,
+                                        )}" data-block-ref-id="${escapeHtml(docId)}">${ICON.doc}<span>${escapeHtml(
+                                    details.title || details.hPath || docId,
+                                )}</span>${imgBadge}</span>
+                                    </div>
+                                `;
+                            },
+                        });
                     }
                 } else if (m.customType === "practice-thinking") {
                     const details = (m.details ?? {}) as { text?: string };
-                    const timeStr = m.timestamp ? this.formatRelativeTime(m.timestamp) : "";
-                    blocksHtml.push(`
-                        <div class="lh-msg lh-msg--user" data-msg-id="${escapeHtml(m.id)}">
-                            <div class="lh-msg__bubble b3-typography">${renderMarkdown(details.text || m.content)}</div>
-                            <div class="lh-msg__meta">
-                                ${timeStr ? `<span class="lh-msg__time">${escapeHtml(timeStr)}</span>` : ""}
-                                <button type="button" class="lh-msg-action-btn" data-action="copy-user-msg" data-msg-id="${escapeHtml(m.id)}" title="Copy message" aria-label="Copy message">${ICON.copy}</button>
-                                <button type="button" class="lh-msg-action-btn" data-action="undo-user-msg" data-msg-id="${escapeHtml(m.id)}" title="Undo to here" aria-label="Undo to here">${ICON.undo}</button>
-                            </div>
-                        </div>
-                    `);
+                    const body = details.text || m.content;
+                    const sig = `pt:${body.length}:${m.timestamp ?? 0}`;
+                    items.push({
+                        key: m.id,
+                        sig,
+                        isAssistant: false,
+                        renderHtml: () => {
+                            const timeStr = m.timestamp ? this.formatRelativeTime(m.timestamp) : "";
+                            return `
+                                <div class="lh-msg lh-msg--user" data-msg-id="${escapeHtml(m.id)}">
+                                    <div class="lh-msg__bubble b3-typography">${renderMarkdown(body)}</div>
+                                    <div class="lh-msg__meta">
+                                        ${timeStr ? `<span class="lh-msg__time">${escapeHtml(timeStr)}</span>` : ""}
+                                        <button type="button" class="lh-msg-action-btn" data-action="copy-user-msg" data-msg-id="${escapeHtml(m.id)}" title="Copy message" aria-label="Copy message">${ICON.copy}</button>
+                                        <button type="button" class="lh-msg-action-btn" data-action="undo-user-msg" data-msg-id="${escapeHtml(m.id)}" title="Undo to here" aria-label="Undo to here">${ICON.undo}</button>
+                                    </div>
+                                </div>
+                            `;
+                        },
+                    });
                 }
                 continue;
             }
 
             if (m.role === "assistant") {
-                const html = this.renderAssistantMessage(
-                    chat,
-                    m,
-                    resultsByCallId,
-                    pendingQ?.toolCallId ?? null,
-                    activeProb?.toolCallId ?? null,
-                );
-                if (html) blocksHtml.push(html);
+                const blockSig = m.content
+                    .map((b) => {
+                        if (b.type === "text") return `t:${b.text.length}`;
+                        if (b.type === "thinking") return `th:${b.thinking.length}`;
+                        if (b.type === "toolCall") {
+                            const res = resultsByCallId.get(b.id);
+                            const isPending = b.id === pendingQId ? "PQ" : b.id === activeProbId ? "AP" : "";
+                            return `tc:${b.id}:${b.name}:${isPending}:${res ? res.id : "none"}`;
+                        }
+                        return "";
+                    })
+                    .join("|");
+                items.push({
+                    key: m.id,
+                    sig: `a:${blockSig}`,
+                    isAssistant: true,
+                    renderHtml: () =>
+                        this.renderAssistantMessage(chat, m, resultsByCallId, pendingQId, activeProbId),
+                });
             }
         }
 
-        transcriptEl.innerHTML = blocksHtml.join("\n");
-        this.decorateAssistantBlocks(transcriptEl, chat);
-        hydrateVisuals(transcriptEl);
-        this.syncScrollDownButton();
+        // Full reset only when switching chats or transitioning out of empty state
+        const needFullReset =
+            this.renderedTranscriptChatId !== chat.id || Boolean(transcriptEl.dataset.emptySig);
+        if (needFullReset) {
+            cleanupVisuals(transcriptEl);
+            transcriptEl.innerHTML = "";
+            delete transcriptEl.dataset.emptySig;
+            this.renderedTranscriptChatId = chat.id;
+        }
+
+        const existingByKey = new Map<string, HTMLElement>();
+        Array.from(transcriptEl.children).forEach((child) => {
+            const el = child as HTMLElement;
+            const k = el.dataset.renderKey;
+            if (k) existingByKey.set(k, el);
+            else {
+                cleanupVisuals(el);
+                el.remove();
+            }
+        });
+
+        const activeKeys = new Set(items.map((it) => it.key));
+        for (const [k, el] of existingByKey.entries()) {
+            if (!activeKeys.has(k)) {
+                cleanupVisuals(el);
+                el.remove();
+                existingByKey.delete(k);
+            }
+        }
+
+        let domChanged = needFullReset;
+        const notesByKey = this.groupSideNotesByAnchor(chat);
+        let cursorIdx = 0;
+
+        for (const item of items) {
+            const existing = existingByKey.get(item.key);
+            if (existing && existing.dataset.renderSig === item.sig) {
+                // Message is completely unchanged — leave DOM, 3D iframes, & side-notes untouched!
+                const currentAtPos = transcriptEl.children[cursorIdx];
+                if (currentAtPos !== existing) {
+                    transcriptEl.insertBefore(existing, currentAtPos ?? null);
+                }
+                cursorIdx++;
+                continue;
+            }
+
+            const html = item.renderHtml().trim();
+            if (!html) {
+                if (existing) {
+                    cleanupVisuals(existing);
+                    existing.remove();
+                    domChanged = true;
+                }
+                continue;
+            }
+
+            const tmp = document.createElement("div");
+            tmp.innerHTML = html;
+            const nextEl = tmp.firstElementChild as HTMLElement | null;
+            if (!nextEl) continue;
+
+            nextEl.dataset.renderKey = item.key;
+            nextEl.dataset.renderSig = item.sig;
+
+            if (existing) {
+                cleanupVisuals(existing);
+                existing.replaceWith(nextEl);
+            } else {
+                const refNode = transcriptEl.children[cursorIdx] ?? null;
+                transcriptEl.insertBefore(nextEl, refNode);
+            }
+
+            if (item.isAssistant) {
+                this.decorateSingleAssistantMessage(nextEl, notesByKey);
+            }
+            hydrateVisuals(nextEl);
+            domChanged = true;
+            cursorIdx++;
+        }
+
+        if (domChanged) {
+            this.syncScrollDownButton();
+        }
     }
 
     private renderAssistantMessage(
@@ -1293,60 +1462,123 @@ export class SidebarView {
     }
 
     private renderStreamingSlot(): void {
-        cleanupVisuals(this.streamingSlotEl);
         if (!this.activeChatId) {
-            this.streamingSlotEl.innerHTML = "";
+            if (this.streamingSlotEl.childElementCount > 0) {
+                cleanupVisuals(this.streamingSlotEl);
+                this.streamingSlotEl.innerHTML = "";
+            }
             return;
         }
         const st = this.runner.getState(this.activeChatId);
         if (!st.busy && !st.error) {
-            this.streamingSlotEl.innerHTML = "";
+            if (this.streamingSlotEl.childElementCount > 0) {
+                cleanupVisuals(this.streamingSlotEl);
+                this.streamingSlotEl.innerHTML = "";
+            }
             return;
         }
 
-        const parts: string[] = [];
+        // Maintain stable child hosts so completed visual blocks (3D iframes/diagrams)
+        // are NEVER torn down while subsequent text tokens stream in underneath.
+        let wrap = this.streamingSlotEl.querySelector<HTMLElement>(".lh-stream-wrap");
+        if (!wrap) {
+            this.streamingSlotEl.innerHTML = `
+                <div class="lh-msg lh-msg--assistant lh-stream-wrap">
+                    <div class="lh-assistant-prose b3-typography lh-stream-prose-host"></div>
+                    <div class="lh-stream-status-host"></div>
+                </div>
+            `;
+            wrap = this.streamingSlotEl.querySelector<HTMLElement>(".lh-stream-wrap")!;
+        }
+
+        const proseHost = wrap.querySelector<HTMLElement>(".lh-stream-prose-host")!;
+        const statusHost = wrap.querySelector<HTMLElement>(".lh-stream-status-host")!;
+
+        const textParts: string[] = [];
         if (st.streamingMessage) {
             for (const b of st.streamingMessage.content) {
                 if (b.type === "text" && b.text) {
-                    parts.push(`<div class="lh-assistant-prose b3-typography">${renderMarkdown(b.text)}</div>`);
+                    textParts.push(b.text);
                 }
             }
         }
+        const combinedText = textParts.join("\n\n");
+        if (combinedText) {
+            proseHost.classList.remove("fn__none");
+            patchStreamingMarkdown(proseHost, combinedText);
+        } else {
+            if (proseHost.childElementCount > 0) {
+                cleanupVisuals(proseHost);
+                proseHost.innerHTML = "";
+            }
+            proseHost.classList.add("fn__none");
+        }
+
+        const statusParts: string[] = [];
         if (st.activeToolStatus) {
-            parts.push(
+            statusParts.push(
                 `<div class="lh-typing-indicator"><span class="lh-typing-dots"><span></span><span></span><span></span></span><span>${escapeHtml(st.activeToolStatus)}</span></div>`,
             );
-        } else if (st.busy && parts.length === 0) {
-            parts.push(
+        } else if (st.busy && !combinedText) {
+            statusParts.push(
                 `<div class="lh-typing-indicator"><span class="lh-typing-dots"><span></span><span></span><span></span></span><span>Thinking</span></div>`,
             );
         }
         if (st.error) {
-            parts.push(`<div class="lh-error-banner">${escapeHtml(st.error)}</div>`);
+            statusParts.push(`<div class="lh-error-banner">${escapeHtml(st.error)}</div>`);
         }
-
-        this.streamingSlotEl.innerHTML = `<div class="lh-msg lh-msg--assistant">${parts.join("\n")}</div>`;
-        hydrateVisuals(this.streamingSlotEl);
+        const statusHtml = statusParts.join("\n");
+        if (statusHost.dataset.lastHtml !== statusHtml) {
+            statusHost.dataset.lastHtml = statusHtml;
+            statusHost.innerHTML = statusHtml;
+        }
         this.syncScrollDownButton();
     }
 
-    private renderQuestionCard(): void {
-        this.destroyQuestionMiniEditors();
-        cleanupVisuals(this.questionSlotEl);
+    private renderQuestionCard(force = false): void {
         const chat = this.peekActiveChat();
         if (!chat) {
-            this.questionSlotEl.innerHTML = "";
+            if (this.renderedQuestionKey !== "none") {
+                this.destroyQuestionMiniEditors();
+                cleanupVisuals(this.questionSlotEl);
+                this.questionSlotEl.innerHTML = "";
+                this.renderedQuestionKey = "none";
+            }
             return;
         }
 
         const st = this.runner.getState(chat.id);
         if (st.busy) {
-            this.questionSlotEl.innerHTML = "";
+            if (this.renderedQuestionKey !== "busy") {
+                this.destroyQuestionMiniEditors();
+                cleanupVisuals(this.questionSlotEl);
+                this.questionSlotEl.innerHTML = "";
+                this.renderedQuestionKey = "busy";
+            }
             return;
         }
 
         const pendingQ = danglingQuestionOf(chat.messages);
         const activeProb = activeProblemOf(chat.messages);
+        const scribbleFlag =
+            this.questionDraft && pendingQ && this.questionDraft.toolCallId === pendingQ.toolCallId
+                ? `${this.questionDraft.scribbleOpen ? 1 : 0}:${this.questionDraft.scribbleExpanded ? 1 : 0}:${this.questionDraft.scribbleSnapshot ? 1 : 0}`
+                : "0";
+        const nextKey = pendingQ
+            ? `q:${chat.id}:${pendingQ.toolCallId}:${this.pausedQuestionToolCallId === pendingQ.toolCallId ? "paused" : "open"}:${scribbleFlag}`
+            : chat.kind === "practice" && activeProb
+              ? `prob:${chat.id}:${activeProb.toolCallId}`
+              : chat.kind === "practice" && !activeProb && chat.messages.length > 0
+                ? `next:${chat.id}`
+                : `idle:${chat.id}`;
+
+        if (!force && nextKey === this.renderedQuestionKey) {
+            return;
+        }
+        this.renderedQuestionKey = nextKey;
+
+        this.destroyQuestionMiniEditors();
+        cleanupVisuals(this.questionSlotEl);
 
         // 1. Active Question Card (inline at the bottom of the chat stream)
         if (pendingQ) {
@@ -1870,16 +2102,16 @@ export class SidebarView {
                     this.questionDraft.selectedValues = new Set([val]);
                     this.questionDraft.otherSelected = false;
                 }
-                this.renderQuestionCard();
+                this.syncQuestionCardSelectionInPlace();
             } else if (action === "toggle-other") {
                 if (!this.questionDraft) return;
                 this.questionDraft.otherSelected = !this.questionDraft.otherSelected;
-                this.renderQuestionCard();
+                this.syncQuestionCardSelectionInPlace();
             } else if (action === "set-confidence") {
                 const idx = Number(target.dataset.confIdx ?? DEFAULT_CONFIDENCE_INDEX);
                 if (this.questionDraft && !Number.isNaN(idx)) {
                     this.questionDraft.confidenceIndex = idx;
-                    this.renderQuestionCard();
+                    this.syncQuestionCardConfidenceInPlace();
                 }
             } else if (action === "toggle-thinking-mic") {
                 if (!this.questionDraft || target.classList.contains("lh-mic-btn--busy")) return;
@@ -2410,81 +2642,115 @@ export class SidebarView {
         return msgWrap.querySelector(`.lh-step-block[data-block-idx="${blockIndex - 1}"]`) as HTMLElement | null;
     }
 
-    private decorateAssistantBlocks(transcriptEl: HTMLElement, chat: ChatRecord): void {
-        const sideNotes = chat.sideNotes ?? [];
+    private syncQuestionCardSelectionInPlace(): void {
+        if (!this.questionDraft) return;
+        const draft = this.questionDraft;
+        this.questionSlotEl.querySelectorAll<HTMLElement>(".lh-opt[data-opt-value]").forEach((optEl) => {
+            const v = optEl.dataset.optValue ?? "";
+            optEl.classList.toggle("lh-opt--selected", draft.selectedValues.has(v));
+        });
+        const otherEl = this.questionSlotEl.querySelector<HTMLElement>(".lh-opt--other");
+        if (otherEl) {
+            otherEl.classList.toggle("lh-opt--selected", draft.otherSelected);
+        }
+    }
+
+    private syncQuestionCardConfidenceInPlace(): void {
+        if (!this.questionDraft) return;
+        const idx = this.questionDraft.confidenceIndex;
+        const confValue = CONFIDENCE_STOPS[idx] ?? 50;
+        this.questionSlotEl.querySelectorAll<HTMLElement>(".lh-conf-chip[data-conf-idx]").forEach((chip) => {
+            chip.classList.toggle("lh-conf-chip--active", Number(chip.dataset.confIdx) === idx);
+        });
+        const submitBtn = this.questionSlotEl.querySelector<HTMLButtonElement>(
+            '[data-action="submit-question-answer"]',
+        );
+        if (submitBtn && submitBtn.textContent?.includes("·")) {
+            submitBtn.textContent = `Submit · ${confValue}%`;
+        }
+    }
+
+    private groupSideNotesByAnchor(chat: Readonly<ChatRecord>): Map<string, SideNoteThread[]> {
         const notesByKey = new Map<string, SideNoteThread[]>();
-        for (const sn of sideNotes) {
+        for (const sn of chat.sideNotes ?? []) {
             const key = `${sn.messageId}:${sn.blockIndex}`;
             const list = notesByKey.get(key) ?? [];
             list.push(sn);
             notesByKey.set(key, list);
         }
+        return notesByKey;
+    }
 
-        const assistantMsgs = transcriptEl.querySelectorAll<HTMLElement>(".lh-msg--assistant[data-msg-id]");
-        assistantMsgs.forEach((msgEl) => {
-            const messageId = msgEl.dataset.msgId;
-            if (!messageId) return;
+    private decorateSingleAssistantMessage(
+        msgEl: HTMLElement,
+        notesByKey: Map<string, SideNoteThread[]>,
+    ): void {
+        const messageId = msgEl.dataset.msgId;
+        if (!messageId) return;
 
-            const proseBlocks = msgEl.querySelectorAll<HTMLElement>(".lh-assistant-prose");
-            let blockIndex = 0;
+        const proseBlocks = msgEl.querySelectorAll<HTMLElement>(".lh-assistant-prose");
+        let blockIndex = 0;
 
-            proseBlocks.forEach((proseEl) => {
-                // Wrap bare <table> elements in a relative wrapper so the floating hover toolbar renders cleanly
-                proseEl.querySelectorAll<HTMLTableElement>("table").forEach((tableEl) => {
-                    if (tableEl.parentElement?.classList.contains("lh-table-wrap")) return;
-                    const wrap = document.createElement("div");
-                    wrap.className = "lh-table-wrap";
-                    tableEl.parentNode?.insertBefore(wrap, tableEl);
-                    wrap.appendChild(tableEl);
-                });
+        proseBlocks.forEach((proseEl) => {
+            // Wrap bare <table> elements in a relative wrapper so the floating hover toolbar renders cleanly
+            proseEl.querySelectorAll<HTMLTableElement>("table").forEach((tableEl) => {
+                if (tableEl.parentElement?.classList.contains("lh-table-wrap")) return;
+                const wrap = document.createElement("div");
+                wrap.className = "lh-table-wrap";
+                tableEl.parentNode?.insertBefore(wrap, tableEl);
+                wrap.appendChild(tableEl);
+            });
 
-                const selector = "p, li, .lh-math-block, blockquote, .lh-table-wrap, pre, h1, h2, h3, h4, h5, h6";
-                const candidates = Array.from(proseEl.querySelectorAll<HTMLElement>(selector)).filter((el) => {
-                    // Avoid double-decorating elements nested inside another matched step block (e.g. <p> inside <li> or <td>)
-                    const parentMatch = el.parentElement?.closest(selector);
-                    if (parentMatch && proseEl.contains(parentMatch)) return false;
-                    // Skip tiny empty paragraphs
-                    if (
-                        !el.classList.contains("lh-math-block") &&
-                        !el.classList.contains("lh-table-wrap") &&
-                        !(el.textContent ?? "").trim()
-                    ) {
-                        return false;
-                    }
-                    return true;
-                });
+            const selector =
+                "p, li, .lh-math-block, .lh-callout, blockquote, .lh-table-wrap, pre, h1, h2, h3, h4, h5, h6";
+            const candidates = Array.from(proseEl.querySelectorAll<HTMLElement>(selector)).filter((el) => {
+                // Skip anything inside a visual card (interactive visual toolbars/errors)
+                if (el.closest(".lh-visual-mount")) return false;
+                // Avoid double-decorating elements nested inside another matched step block (e.g. <p> inside <li>, .lh-callout, or <td>)
+                const parentMatch = el.parentElement?.closest(selector);
+                if (parentMatch && proseEl.contains(parentMatch)) return false;
+                // Skip tiny empty paragraphs
+                if (
+                    !el.classList.contains("lh-math-block") &&
+                    !el.classList.contains("lh-table-wrap") &&
+                    !el.classList.contains("lh-callout") &&
+                    !(el.textContent ?? "").trim()
+                ) {
+                    return false;
+                }
+                return true;
+            });
 
-                for (const blockEl of candidates) {
-                    const idx = blockIndex++;
-                    blockEl.classList.add("lh-step-block");
-                    blockEl.dataset.blockIdx = String(idx);
+            for (const blockEl of candidates) {
+                const idx = blockIndex++;
+                blockEl.classList.add("lh-step-block");
+                blockEl.dataset.blockIdx = String(idx);
 
-                    const actions = document.createElement("span");
-                    actions.className = "lh-block-actions";
-                    actions.setAttribute("contenteditable", "false");
-                    actions.innerHTML = `
-                        <button type="button" class="lh-block-actions__btn" data-block-action="explain" title="Don't follow — break this down">${ICON.help}</button>
-                        <button type="button" class="lh-block-actions__btn" data-block-action="bridge" title="How does this follow from the previous step?">${ICON.bridge}</button>
-                        <button type="button" class="lh-block-actions__btn" data-block-action="relevance" title="Why does this matter here?">${ICON.target}</button>
-                        <button type="button" class="lh-block-actions__btn" data-block-action="example" title="Give an example or intuition">${ICON.spark}</button>
-                        <button type="button" class="lh-block-actions__btn" data-block-action="custom" title="Ask a custom question about this block">${ICON.ask}</button>
-                        <button type="button" class="lh-block-actions__btn" data-block-action="insert-cursor" title="Insert into active note at cursor">${ICON.insert}</button>
-                    `;
-                    blockEl.appendChild(actions);
+                const actions = document.createElement("span");
+                actions.className = "lh-block-actions";
+                actions.setAttribute("contenteditable", "false");
+                actions.innerHTML = `
+                    <button type="button" class="lh-block-actions__btn" data-block-action="explain" title="Don't follow — break this down">${ICON.help}</button>
+                    <button type="button" class="lh-block-actions__btn" data-block-action="bridge" title="How does this follow from the previous step?">${ICON.bridge}</button>
+                    <button type="button" class="lh-block-actions__btn" data-block-action="relevance" title="Why does this matter here?">${ICON.target}</button>
+                    <button type="button" class="lh-block-actions__btn" data-block-action="example" title="Give an example or intuition">${ICON.spark}</button>
+                    <button type="button" class="lh-block-actions__btn" data-block-action="custom" title="Ask a custom question about this block">${ICON.ask}</button>
+                    <button type="button" class="lh-block-actions__btn" data-block-action="insert-cursor" title="Insert into active note at cursor">${ICON.insert}</button>
+                `;
+                blockEl.appendChild(actions);
 
-                    const anchored = notesByKey.get(`${messageId}:${idx}`);
-                    if (anchored && anchored.length > 0) {
-                        const slot = document.createElement("div");
-                        slot.className = "lh-sidenote-slot";
-                        slot.innerHTML = anchored.map((sn) => this.renderSideNoteHtml(sn)).join("\n");
-                        if (blockEl.tagName === "LI") {
-                            blockEl.appendChild(slot);
-                        } else {
-                            blockEl.insertAdjacentElement("afterend", slot);
-                        }
+                const anchored = notesByKey.get(`${messageId}:${idx}`);
+                if (anchored && anchored.length > 0) {
+                    const slot = document.createElement("div");
+                    slot.className = "lh-sidenote-slot";
+                    slot.innerHTML = anchored.map((sn) => this.renderSideNoteHtml(sn)).join("\n");
+                    if (blockEl.tagName === "LI") {
+                        blockEl.appendChild(slot);
+                    } else {
+                        blockEl.insertAdjacentElement("afterend", slot);
                     }
                 }
-            });
+            }
         });
     }
 
@@ -2575,35 +2841,96 @@ export class SidebarView {
 
     private focusSideNoteInput(threadId: string): void {
         window.requestAnimationFrame(() => {
-            const input = this.streamEl.querySelector(
-                `.lh-sidenote[data-sidenote-id="${threadId}"] .lh-sidenote__input`,
-            ) as HTMLInputElement | null;
-            input?.focus();
+            const card = this.streamEl.querySelector(
+                `.lh-sidenote[data-sidenote-id="${threadId}"]`,
+            ) as HTMLElement | null;
+            const input = card?.querySelector(".lh-sidenote__input") as HTMLInputElement | null;
+            if (!input || !card) return;
+            // Focus without browser jump-scrolling the transcript
+            input.focus({ preventScroll: true });
+            // Only nudge scroll gently if the input is actually clipped below the viewport
+            const streamRect = this.streamEl.getBoundingClientRect();
+            const cardRect = card.getBoundingClientRect();
+            if (cardRect.bottom > streamRect.bottom - 12) {
+                this.streamEl.scrollTop += cardRect.bottom - streamRect.bottom + 20;
+            }
         });
     }
 
     private updateSideNoteInPlace(threadId: string): void {
-        const chat = this.getActiveChat();
+        const chat = this.peekActiveChat();
         if (!chat) return;
         const thread = chat.sideNotes?.find((t) => t.id === threadId);
         const existingEl = this.streamEl.querySelector(`.lh-sidenote[data-sidenote-id="${threadId}"]`) as HTMLElement | null;
         if (!thread) {
-            existingEl?.remove();
+            if (existingEl) {
+                const parentSlot = existingEl.parentElement;
+                cleanupVisuals(existingEl);
+                existingEl.remove();
+                if (parentSlot?.classList.contains("lh-sidenote-slot") && parentSlot.childElementCount === 0) {
+                    parentSlot.remove();
+                }
+            }
             return;
         }
         if (!existingEl) {
-            this.renderTranscript();
+            // Insert directly under the anchor block in place — zero full-transcript refresh!
+            const msgEl = this.streamEl.querySelector(
+                `.lh-msg--assistant[data-msg-id="${thread.messageId}"]`,
+            ) as HTMLElement | null;
+            const blockEl = msgEl?.querySelector(
+                `.lh-step-block[data-block-idx="${thread.blockIndex}"]`,
+            ) as HTMLElement | null;
+            if (!blockEl) return;
+
+            let slot: HTMLElement | null = null;
+            if (blockEl.tagName === "LI") {
+                slot = blockEl.querySelector(":scope > .lh-sidenote-slot") as HTMLElement | null;
+                if (!slot) {
+                    slot = document.createElement("div");
+                    slot.className = "lh-sidenote-slot";
+                    blockEl.appendChild(slot);
+                }
+            } else {
+                const nextSib = blockEl.nextElementSibling as HTMLElement | null;
+                if (nextSib?.classList.contains("lh-sidenote-slot")) {
+                    slot = nextSib;
+                } else {
+                    slot = document.createElement("div");
+                    slot.className = "lh-sidenote-slot";
+                    blockEl.insertAdjacentElement("afterend", slot);
+                }
+            }
+
+            const tmp = document.createElement("div");
+            tmp.innerHTML = this.renderSideNoteHtml(thread).trim();
+            const card = tmp.firstElementChild as HTMLElement | null;
+            if (card) {
+                slot.appendChild(card);
+                hydrateVisuals(card);
+            }
+            this.syncScrollDownButton();
             return;
         }
 
         const stream = this.runner.getSideNoteStream(threadId);
-        // While streaming tokens, update ONLY the streaming slot so we never disturb scroll or focus
+        // While streaming tokens, patch ONLY the streaming slot without disturbing scroll, focus, or visuals
         if (stream?.busy) {
+            const bodyEl = existingEl.querySelector(".lh-sidenote__body") as HTMLElement | null;
+            bodyEl?.classList.remove("fn__none");
             const streamSlot = existingEl.querySelector(".lh-sidenote__stream") as HTMLElement | null;
             if (streamSlot) {
-                streamSlot.innerHTML = stream.text
-                    ? `<div class="lh-sidenote__reply lh-sidenote__reply--streaming b3-typography">${renderMarkdown(stream.text)}</div>`
-                    : `<div class="lh-sidenote__thinking">Thinking...</div>`;
+                if (stream.text) {
+                    let replyHost = streamSlot.querySelector<HTMLElement>(".lh-sidenote__reply--streaming");
+                    if (!replyHost) {
+                        streamSlot.innerHTML = `<div class="lh-sidenote__reply lh-sidenote__reply--streaming b3-typography"></div>`;
+                        replyHost = streamSlot.querySelector<HTMLElement>(".lh-sidenote__reply--streaming")!;
+                    }
+                    patchStreamingMarkdown(replyHost, stream.text);
+                } else if (!streamSlot.querySelector(".lh-sidenote__thinking")) {
+                    cleanupVisuals(streamSlot);
+                    streamSlot.innerHTML = `<div class="lh-sidenote__thinking">Thinking...</div>`;
+                }
                 this.syncScrollDownButton();
                 return;
             }
@@ -2817,32 +3144,84 @@ export class SidebarView {
 
         if (!hasContent) {
             this.sideAgentMsgsEl.classList.add("fn__none");
-            this.sideAgentMsgsEl.innerHTML = "";
+            if (this.sideAgentMsgsEl.childElementCount > 0) {
+                cleanupVisuals(this.sideAgentMsgsEl);
+                this.sideAgentMsgsEl.innerHTML = "";
+            }
+            this.renderedSideAgentChatId = this.activeChatId;
+            this.renderedSideAgentCount = 0;
             return;
         }
 
         this.sideAgentMsgsEl.classList.remove("fn__none");
-        const htmlParts: string[] = st.entries.map((entry) =>
-            entry.role === "user"
-                ? `<div class="lh-side-agent__msg lh-side-agent__msg--user">${escapeHtml(entry.text)}</div>`
-                : `<div class="lh-side-agent__msg lh-side-agent__msg--assistant b3-typography">${renderMarkdown(entry.text)}</div>`,
-        );
 
+        // Remember if user was near the bottom so we never hijack scroll when they're inspecting a diagram
+        const distFromBottom =
+            this.sideAgentMsgsEl.scrollHeight -
+            this.sideAgentMsgsEl.scrollTop -
+            this.sideAgentMsgsEl.clientHeight;
+        const wasNearBottom = distFromBottom < 80;
+
+        let historyEl = this.sideAgentMsgsEl.querySelector<HTMLElement>(".lh-side-agent__history");
+        let liveEl = this.sideAgentMsgsEl.querySelector<HTMLElement>(".lh-side-agent__live");
+
+        if (
+            !historyEl ||
+            !liveEl ||
+            this.renderedSideAgentChatId !== this.activeChatId ||
+            st.entries.length < this.renderedSideAgentCount
+        ) {
+            cleanupVisuals(this.sideAgentMsgsEl);
+            this.sideAgentMsgsEl.innerHTML = `<div class="lh-side-agent__history"></div><div class="lh-side-agent__live"></div>`;
+            historyEl = this.sideAgentMsgsEl.querySelector<HTMLElement>(".lh-side-agent__history")!;
+            liveEl = this.sideAgentMsgsEl.querySelector<HTMLElement>(".lh-side-agent__live")!;
+            this.renderedSideAgentChatId = this.activeChatId;
+            this.renderedSideAgentCount = 0;
+        }
+
+        // Append ONLY newly committed side-agent messages so previous 3D visuals stay intact
+        if (st.entries.length > this.renderedSideAgentCount) {
+            for (let i = this.renderedSideAgentCount; i < st.entries.length; i++) {
+                const entry = st.entries[i]!;
+                const div = document.createElement("div");
+                if (entry.role === "user") {
+                    div.className = "lh-side-agent__msg lh-side-agent__msg--user";
+                    div.textContent = entry.text;
+                } else {
+                    div.className = "lh-side-agent__msg lh-side-agent__msg--assistant b3-typography";
+                    div.innerHTML = renderMarkdown(entry.text);
+                    hydrateVisuals(div);
+                }
+                historyEl.appendChild(div);
+            }
+            this.renderedSideAgentCount = st.entries.length;
+        }
+
+        // Patch live streaming / thinking / error slot incrementally
         if (st.busy) {
-            htmlParts.push(
-                st.streamingText
-                    ? `<div class="lh-side-agent__msg lh-side-agent__msg--assistant b3-typography">${renderMarkdown(st.streamingText)}</div>`
-                    : `<div class="lh-side-agent__thinking"><span class="lh-typing-dots"><span></span><span></span><span></span></span></div>`,
-            );
-        }
-        if (st.error) {
-            htmlParts.push(`<div class="lh-side-agent__error">${escapeHtml(st.error)}</div>`);
+            if (st.streamingText) {
+                let msgHost = liveEl.querySelector<HTMLElement>(".lh-side-agent__stream-prose");
+                if (!msgHost) {
+                    cleanupVisuals(liveEl);
+                    liveEl.innerHTML = `<div class="lh-side-agent__msg lh-side-agent__msg--assistant b3-typography lh-side-agent__stream-prose"></div>`;
+                    msgHost = liveEl.querySelector<HTMLElement>(".lh-side-agent__stream-prose")!;
+                }
+                patchStreamingMarkdown(msgHost, st.streamingText);
+            } else if (!liveEl.querySelector(".lh-side-agent__thinking")) {
+                cleanupVisuals(liveEl);
+                liveEl.innerHTML = `<div class="lh-side-agent__thinking"><span class="lh-typing-dots"><span></span><span></span><span></span></span></div>`;
+            }
+        } else if (st.error) {
+            cleanupVisuals(liveEl);
+            liveEl.innerHTML = `<div class="lh-side-agent__error">${escapeHtml(st.error)}</div>`;
+        } else if (liveEl.childElementCount > 0) {
+            cleanupVisuals(liveEl);
+            liveEl.innerHTML = "";
         }
 
-        cleanupVisuals(this.sideAgentMsgsEl);
-        this.sideAgentMsgsEl.innerHTML = htmlParts.join("\n");
-        hydrateVisuals(this.sideAgentMsgsEl);
-        this.sideAgentMsgsEl.scrollTop = this.sideAgentMsgsEl.scrollHeight;
+        if (wasNearBottom) {
+            this.sideAgentMsgsEl.scrollTop = this.sideAgentMsgsEl.scrollHeight;
+        }
     }
 
     private async submitActiveQuestionDraft(dontKnow: boolean): Promise<void> {
