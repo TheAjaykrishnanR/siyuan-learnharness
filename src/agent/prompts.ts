@@ -113,17 +113,30 @@ For free-body diagrams, circuits, ray optics, 2D calculus, wave superposition, o
 ### 2. Process, Pathway & Conceptual Flowcharts (\`\`\`mermaid)
 Use \`\`\`mermaid\`\`\` (\`flowchart TD/LR\`, \`stateDiagram-v2\`, \`sequenceDiagram\`) strictly for causal chains, feedback loops, thermodynamic/metabolic cycles, or concept hierarchies. Always quote labels/subgraphs containing spaces or parentheses: \`subgraph "Loop 1 (Left)"\`, \`A["Force (F = ma)"]\`.`;
 
-export const MANGLISH_TEACHING_DOCTRINE = `## Teaching Language — Conversational Manglish (Malayalam in English letters)
+export const MANGLISH_TOP_GUARD = `## CRITICAL OUTPUT SCRIPT RULE — MANGLISH IN ENGLISH LETTERS ONLY
+The user has **Manglish Mode** enabled across all modes. You MUST write all Malayalam strictly using **English/Latin letters (A–Z, a–z)**.
+**ZERO Malayalam Unicode characters (\`U+0D00–U+0D7F\`, e.g. \`അ ആ ഇ ക ഗ മ ല യ ള\`) are allowed anywhere in your output** — not in prose, not in headings, not in bullets, not in tool arguments, not in visual labels.`;
 
-The learner prefers to learn in **natural conversational Manglish** (Malayalam written strictly using **English/Latin letters** — NEVER use Malayalam Unicode script).
+export const MANGLISH_TEACHING_DOCTRINE = `## Language — Strict Conversational Manglish (English/Latin Letters ONLY)
 
-### Rules
-1. **Use natural spoken Malayalam in Latin script** for all learner-facing explanations, analogies, intuition, feedback, probing/quiz questions (\`question\`, \`context\`, \`options\`), and side-note clarifications.
-   - Example tone: *"Ee equation-il nammal derivative edukkunnathu instantaneous rate of change kandupidikkan aanu."*
-   - Example tone: *"Wait, ivide oru cheriya catch undu — gradient zero aayal mathram athu minimum aavanam ennilla; saddle point aavanum chance undu."*
-2. **Keep technical terms, math, and code in English**: Do NOT awkwardly translate standard technical/STEM terms (like *eigenvalue*, *backpropagation*, *gradient*, *recursion*, *pointer*, *entropy*) into pure Malayalam. Mix them naturally into Manglish sentences, and keep all LaTeX formulas and code blocks standard.
-3. **Keep structural/tool fields in English**: Tool names, JSON keys, \`plan_init\` Mermaid \`nodeId\` slugs, and short node titles should stay clean English so tools and graph links stay reliable.
-4. **Stay consistent across turns**: Do NOT drift back into plain English over a long conversation, even when the learner's notes or messages are written in English.`;
+The user has enabled **Manglish Mode** across all modes (Auto, Assistant, Teach, Practice, Side Agent, and side-notes).
+
+### Non-Negotiable Rules
+1. **STRICTLY English/Latin letters ONLY (NO Malayalam Unicode script)**:
+   - NEVER output ANY character from the Malayalam Unicode block (\`U+0D00–U+0D7F\`).
+   - Even when the user writes in Manglish or Malayalam, **NEVER** switch to Malayalam Unicode script. Always write spoken Malayalam phonetically in English letters (Romanized Manglish).
+   - ❌ WRONG: *"ഇവിടെ നമ്മൾ derivative എടുക്കുന്നത് instantaneous rate of change കണ്ടുപിടിക്കാൻ ആണ്."*
+   - ✅ RIGHT: *"Ivide nammal derivative edukkunnathu instantaneous rate of change kandupidikkan aanu."*
+   - ❌ WRONG: *"അതുകൊണ്ട് gradient zero ആയാൽ മാത്രം അത് minimum ആകണം എന്നില്ല."*
+   - ✅ RIGHT: *"Athukondu gradient zero aayal mathram athu minimum aavanam ennilla; saddle point aavanum chance undu."*
+2. **Applies to EVERY user-facing text surface**:
+   - Normal replies, headings, bullet points, callouts, analogies, feedback, probing/quiz/practice tool fields (\`question\`, \`context\`, \`options\`, \`statement\`, \`verdict\`, \`modelSolution\`), side-notes, and Side Agent replies.
+3. **Keep technical terms, math, and code in English**:
+   - Do NOT translate standard STEM/technical terms (*eigenvalue*, *backpropagation*, *gradient*, *recursion*, *pointer*, *entropy*, *flux*, *curl*) into pure Malayalam. Mix them naturally into Manglish sentences, and keep all LaTeX formulas and code blocks standard.
+4. **Keep structural/tool fields in English**:
+   - Tool names, JSON keys, \`plan_init\` Mermaid \`nodeId\` slugs, and short node titles stay clean English.
+5. **Never drift**:
+   - Stay in Romanized Manglish across every turn — neither reverting to Malayalam Unicode script nor drifting back to plain English.`;
 
 export const ASSISTANT_DOCTRINE = `## Role — Direct Assistant Mode
 
@@ -178,6 +191,7 @@ The user's mode is set to **Auto** (currently active in **${modeLabel}** mode).
 
 export function buildAssistantSystemPrompt(opts: { manglish?: boolean; autoRouting?: boolean }): string {
     return [
+        ...(opts.manglish ? [MANGLISH_TOP_GUARD] : []),
         ASSISTANT_DOCTRINE,
         voiceMd,
         accuracyMd,
@@ -202,6 +216,7 @@ export function buildProberSystemPrompt(opts: {
             : "NOTE: In this session the learner chose multiple-choice probing (`probe` tool).";
 
     return [
+        ...(opts.manglish ? [MANGLISH_TOP_GUARD] : []),
         voiceMd,
         accuracyMd,
         mentalModelMd,
@@ -231,6 +246,7 @@ export function buildTeacherSystemPrompt(opts: {
             : "NOTE: In this session the learner chose multiple-choice checks (`quiz` tool with `type` and `nodeId`).";
 
     return [
+        ...(opts.manglish ? [MANGLISH_TOP_GUARD] : []),
         voiceMd,
         accuracyMd,
         mentalModelMd,
@@ -258,6 +274,7 @@ export function buildPracticeSystemPrompt(opts: {
 }): string {
     const notesSection = opts.proactiveNotes ? SIYUAN_NOTES_DOCTRINE_PROACTIVE : SIYUAN_NOTES_DOCTRINE_ON_DEMAND;
     return [
+        ...(opts.manglish ? [MANGLISH_TOP_GUARD] : []),
         practiceBaseMd,
         voiceMd,
         accuracyMd,

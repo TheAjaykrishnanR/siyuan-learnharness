@@ -47,6 +47,7 @@ import {
     buildProberSystemPrompt,
     buildTeacherSystemPrompt,
     MANGLISH_TEACHING_DOCTRINE,
+    MANGLISH_TOP_GUARD,
     VISUAL_EXPLANATION_DOCTRINE,
 } from "./prompts";
 import {
@@ -95,6 +96,29 @@ export interface SideAgentState {
     busy: boolean;
     streamingText: string;
     error: string | null;
+}
+
+const MANGLISH_WIRE_REMINDER =
+    "\n\n[Language constraint: Reply in natural conversational Manglish written STRICTLY using English/Latin letters (A-Z). ZERO Malayalam Unicode script characters (U+0D00-U+0D7F). Keep technical terms, math, and code in English.]";
+
+/**
+ * Append a non-persisted Manglish script reminder to the latest user message in wire history
+ * so models do not slip into Malayalam Unicode script when replying to Manglish input.
+ */
+function applyManglishWireReminder(messages: readonly LhMessage[], enabled: boolean): LhMessage[] {
+    if (!enabled) return messages as LhMessage[];
+    for (let i = messages.length - 1; i >= 0; i--) {
+        const m = messages[i]!;
+        if (m.role === "user") {
+            const copy = messages.slice();
+            copy[i] = {
+                ...m,
+                content: `${m.content}${MANGLISH_WIRE_REMINDER}`,
+            };
+            return copy;
+        }
+    }
+    return messages as LhMessage[];
 }
 
 const SIDENOTE_SYSTEM_PROMPT = `You are a concise, clear tutor answering an inline side-note clarification for a learner reading a lesson.
@@ -176,6 +200,7 @@ export class SessionRunner {
         const settings = this.deps.settingsStore.get();
 
         const parts: string[] = [
+            ...(settings.teachInManglish ? [MANGLISH_TOP_GUARD, ``] : []),
             `You are the **Side Agent** inside LearnHarness — a fast, read-only companion assistant sitting alongside the main tutoring session.`,
             `Your job is to answer the learner's quick side questions about:`,
             `- What the main agent is currently doing, which tool it is running, or why a step might be taking long`,
@@ -348,7 +373,7 @@ export class SessionRunner {
             const replyMsg = await streamModelStep({
                 config,
                 systemPrompt,
-                messages: wireHistory,
+                messages: applyManglishWireReminder(wireHistory, Boolean(settings.teachInManglish)),
                 tools: {},
                 callbacks: {
                     signal: ctrl.signal,
@@ -588,6 +613,7 @@ export class SessionRunner {
             const settings = this.deps.settingsStore.get();
             const config = resolveModelConfig(settings, record.settings);
             const sideNoteSystemPrompt = [
+                ...(settings.teachInManglish ? [MANGLISH_TOP_GUARD] : []),
                 SIDENOTE_SYSTEM_PROMPT,
                 VISUAL_EXPLANATION_DOCTRINE,
                 ...(settings.teachInManglish ? [MANGLISH_TEACHING_DOCTRINE] : []),
@@ -595,7 +621,7 @@ export class SessionRunner {
             const replyMsg = await streamModelStep({
                 config,
                 systemPrompt: sideNoteSystemPrompt,
-                messages: wireHistory,
+                messages: applyManglishWireReminder(wireHistory, Boolean(settings.teachInManglish)),
                 tools: {},
                 callbacks: {
                     signal: ctrl.signal,
@@ -1014,7 +1040,7 @@ export class SessionRunner {
                 const assistantMsg = await streamModelStep({
                     config,
                     systemPrompt,
-                    messages: record.messages,
+                    messages: applyManglishWireReminder(record.messages, Boolean(settings.teachInManglish)),
                     tools,
                     callbacks: {
                         signal: ctrl.signal,

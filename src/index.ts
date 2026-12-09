@@ -519,8 +519,8 @@ export default class LearnHarnessPlugin extends Plugin {
 
                     <div class="lh-pref-row">
                         <div class="lh-pref-row__info">
-                            <div class="lh-pref-row__title">Teach in Manglish</div>
-                            <div class="lh-pref-row__desc">Explain concepts, quizzes, and side-notes in conversational Malayalam written in English letters (keeping technical terms and math in English).</div>
+                            <div class="lh-pref-row__title">Reply in Manglish (All Modes)</div>
+                            <div class="lh-pref-row__desc">Respond in conversational Malayalam written strictly in English letters (never Malayalam Unicode script) across Auto, Assistant, Teach, Practice, Side Agent, and side-notes.</div>
                         </div>
                         <input type="checkbox" class="b3-switch" id="lh-pref-manglish" ${
                             teachInManglish ? "checked" : ""
