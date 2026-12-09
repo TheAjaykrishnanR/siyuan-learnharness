@@ -13,6 +13,8 @@ import type { SessionRunner } from "./agent/session-runner";
 import {
     derivedNodeStatus,
     derivePlanStatusesLh,
+    effectiveChatMode,
+    type ChatMode,
     type ChatRecord,
     type LhAssistantMessage,
     type LhToolResultMessage,
@@ -36,6 +38,7 @@ import {
 } from "./core/question-core";
 import { getSiyuanAiProviders, resolveModelConfig } from "./agent/llm-client";
 import {
+    captureAllEditorDrawingSnapshots,
     captureBlockDrawingSnapshot,
     captureIframeDrawingSnapshot,
     extractAssetImagePaths,
@@ -190,7 +193,7 @@ export class SidebarView {
         if (existing.length > 0) {
             this.activeChatId = existing[0]!.id;
         } else {
-            const created = this.stores.createEphemeralChat({ title: "New Chat", kind: "teach" });
+            const created = this.stores.createEphemeralChat({ title: "New Chat", kind: "auto" });
             this.activeChatId = created.id;
         }
 
@@ -211,7 +214,7 @@ export class SidebarView {
             // scope === "chats" | "all"
             if (!this.activeChatId || !this.stores.peekChat(this.activeChatId)) {
                 const chats = this.stores.chatStore.listChats();
-                this.activeChatId = chats[0]?.id ?? this.stores.createEphemeralChat({ title: "New Chat", kind: "teach" }).id;
+                this.activeChatId = chats[0]?.id ?? this.stores.createEphemeralChat({ title: "New Chat", kind: "auto" }).id;
             } else if (ev.scope === "all") {
                 // If an empty startup placeholder was active and real synced chats just arrived, switch to the latest one
                 const cur = this.stores.peekChat(this.activeChatId);
@@ -396,6 +399,11 @@ export class SidebarView {
             const exported = await readNoteMarkdown(docId);
             const title = exported.hPath.split("/").filter(Boolean).pop() || exported.hPath || docId;
             const excerpt = exported.content.slice(0, 6000);
+            const liveDrawings = await captureAllEditorDrawingSnapshots(docId, 4);
+            const drawingImages: NoteImageAttachment[] = liveDrawings.map((d) => ({
+                path: d.path,
+                dataUrl: d.dataUrl,
+            }));
 
             const chat = this.stores.chatStore.createChat({
                 title,
@@ -409,7 +417,11 @@ export class SidebarView {
                     docId,
                     title,
                     hPath: exported.hPath,
-                    markdownExcerpt: excerpt,
+                    markdownExcerpt:
+                        drawingImages.length > 0
+                            ? `${excerpt}\n\n[Attached ${drawingImages.length} live freehand drawing(s) from this note: ${drawingImages.map((i) => i.path).join(", ")}]`
+                            : excerpt,
+                    images: drawingImages.length > 0 ? drawingImages : undefined,
                 }),
             );
             this.stores.chatStore.saveChat(chat);
@@ -579,7 +591,14 @@ export class SidebarView {
         try {
             const match = await getBlockById(blockId);
             if (match) {
-                label = match.content || match.hPath || blockId;
+                const rawLabel = (match.content || "").trim();
+                if (rawLabel) {
+                    label = rawLabel;
+                } else if (/<iframe\b/i.test(match.markdown || "")) {
+                    label = "Freehand Drawing";
+                } else {
+                    label = match.hPath || blockId;
+                }
             }
         } catch {
             // ignore
@@ -704,9 +723,10 @@ export class SidebarView {
                 const s = this.stores.settingsStore.get();
                 const resolved = resolveModelConfig(s, chat?.settings);
                 const modelLabel = resolved.modelLabel || resolved.model || "No AI model";
-                const modeLabel = chat?.kind === "practice" ? "Practice mode" : "Teach mode";
+                const mode: ChatMode = chat?.kind ?? "auto";
+                const resolvedMode = chat?.resolvedMode;
                 const mechanicLabel = s.quizzingMechanic === "explain" ? "Explain" : "Quiz";
-                return { modeLabel, modelLabel, mechanicLabel };
+                return { mode, resolvedMode, modelLabel, mechanicLabel };
             },
             getModelGroups: (): ModelPickerGroup[] => {
                 const chat = this.peekActiveChat();
@@ -745,20 +765,13 @@ export class SidebarView {
                 }
                 void this.insertBlockIntoInput(docId);
             },
-            onToggleMode: () => {
+            onSelectMode: (mode: ChatMode) => {
                 const chat = this.getActiveChat();
                 if (!chat) return;
-                if (chat.messages.length === 0) {
-                    chat.kind = chat.kind === "practice" ? "teach" : "practice";
-                    this.stores.chatStore.saveChat(chat);
-                } else {
-                    const nextKind = chat.kind === "practice" ? "teach" : "practice";
-                    const created = this.stores.chatStore.createChat({
-                        title: nextKind === "practice" ? "Practice" : "New Chat",
-                        kind: nextKind,
-                    });
-                    this.selectChat(created.id);
-                }
+                this.questionDraft = null;
+                this.pausedQuestionToolCallId = null;
+                this.runner.setChatMode(chat.id, mode);
+                this.renderAllChat();
             },
             onCycleModel: () => {
                 const providers = getSiyuanAiProviders().filter((p) => !p.unsupportedAuth);
@@ -930,7 +943,7 @@ export class SidebarView {
 
         const itemsHtml = filtered.map((c) => {
             const isActive = c.id === this.activeChatId;
-            const icon = c.kind === "practice" ? ICON.target : ICON.chat;
+            const icon = effectiveChatMode(c) === "practice" ? ICON.target : ICON.chat;
             const metaParts = [
                 c.linkedDocTitle ? c.linkedDocTitle : "",
                 c.messageCount > 0 ? `${c.messageCount} msgs` : "Empty",
@@ -1031,32 +1044,58 @@ export class SidebarView {
         }
 
         if (chat.messages.length === 0) {
-            const emptySig = `empty:${chat.id}:${chat.kind ?? "teach"}`;
+            const mode: ChatMode = chat.kind ?? "auto";
+            const emptySig = `empty:${chat.id}:${mode}`;
             if (transcriptEl.dataset.emptySig === emptySig) return;
             cleanupVisuals(transcriptEl);
             this.renderedTranscriptChatId = chat.id;
             transcriptEl.dataset.emptySig = emptySig;
-            const isPractice = chat.kind === "practice";
+
+            let title = "How can I help?";
+            let subtitle =
+                "Ask directly, say \"teach me...\" for a guided lesson, or \"practice...\" for drills. Use <code>((</code> to reference SiYuan notes.";
+            let chipsHtml = `
+                <div class="lh-chat-empty__chips">
+                    <button type="button" class="lh-starter-chip" data-action="starter-prompt" data-prompt="Summarize the key ideas in my currently open note.">Summarize my open note</button>
+                    <button type="button" class="lh-starter-chip" data-action="starter-prompt" data-prompt="Teach me the topic in my currently open note, starting from where my understanding ends.">Teach my open note</button>
+                    <button type="button" class="lh-starter-chip" data-action="starter-prompt" data-prompt="Give me practice problems on the key concepts in my currently open note.">Practice my open note</button>
+                </div>
+            `;
+
+            if (mode === "assistant") {
+                title = "Assistant Mode";
+                subtitle =
+                    "Direct answers, derivations, visuals, and SiYuan note help — without probing or a fixed curriculum.";
+                chipsHtml = `
+                    <div class="lh-chat-empty__chips">
+                        <button type="button" class="lh-starter-chip" data-action="starter-prompt" data-prompt="Summarize the key ideas in my currently open note.">Summarize my open note</button>
+                        <button type="button" class="lh-starter-chip" data-action="starter-prompt" data-prompt="Explain the main concept in my currently open note clearly and directly.">Explain my open note</button>
+                    </div>
+                `;
+            } else if (mode === "teach") {
+                title = "What would you like to learn?";
+                subtitle =
+                    "Type a topic below, or use <code>((</code> to reference blocks from your SiYuan notes.";
+                chipsHtml = `
+                    <div class="lh-chat-empty__chips">
+                        <button type="button" class="lh-starter-chip" data-action="starter-prompt" data-prompt="Teach me the topic in my currently open note, starting from where my understanding ends.">Teach my open note</button>
+                        <button type="button" class="lh-starter-chip" data-action="starter-prompt" data-prompt="Help me work through the questions in my open note step by step.">Work through note questions</button>
+                        <button type="button" class="lh-starter-chip" data-action="starter-prompt" data-prompt="Quiz me on the key concepts in my open note to find my weak spots.">Find my weak spots</button>
+                    </div>
+                `;
+            } else if (mode === "practice") {
+                title = "Practice Mode";
+                subtitle =
+                    "Type a topic below, or use <code>((</code> to reference blocks from your SiYuan notes for targeted problems.";
+                chipsHtml = "";
+            }
+
             transcriptEl.innerHTML = `
                 <div class="lh-chat-empty">
                     <div class="lh-chat-empty__orb">${ICON.orb}</div>
-                    <div class="lh-chat-empty__title">
-                        ${isPractice ? "Practice Mode" : "What would you like to learn?"}
-                    </div>
-                    <div class="lh-chat-empty__sub">
-                        Type a topic below, or use <code>((</code> to reference blocks from your SiYuan notes.
-                    </div>
-                    ${
-                        isPractice
-                            ? ""
-                            : `
-                        <div class="lh-chat-empty__chips">
-                            <button type="button" class="lh-starter-chip" data-action="starter-prompt" data-prompt="Teach me the topic in my currently open note, starting from where my understanding ends.">Teach my open note</button>
-                            <button type="button" class="lh-starter-chip" data-action="starter-prompt" data-prompt="Help me work through the questions in my open note step by step.">Work through note questions</button>
-                            <button type="button" class="lh-starter-chip" data-action="starter-prompt" data-prompt="Quiz me on the key concepts in my open note to find my weak spots.">Find my weak spots</button>
-                        </div>
-                    `
-                    }
+                    <div class="lh-chat-empty__title">${title}</div>
+                    <div class="lh-chat-empty__sub">${subtitle}</div>
+                    ${chipsHtml}
                 </div>
             `;
             this.syncScrollDownButton();
@@ -1321,7 +1360,8 @@ export class SidebarView {
                 if (
                     block.name.startsWith("siyuan_") ||
                     block.name === "list_sessions" ||
-                    block.name === "list_propositions"
+                    block.name === "list_propositions" ||
+                    block.name === "inspect_topic_mindset"
                 ) {
                     const summary = this.describeReadToolCall(block.name, block.arguments);
                     parts.push(`
@@ -1331,6 +1371,23 @@ export class SidebarView {
                                 res ? res.content.map((c) => c.text).join("\n") : "Reading...",
                             )}</pre>
                         </details>
+                    `);
+                    continue;
+                }
+
+                // Quiet Auto mode switch indicator
+                if (block.name === "switch_mode" && res && !res.isError) {
+                    const targetMode = String(block.arguments?.mode ?? "");
+                    const modeTitle =
+                        targetMode === "teach"
+                            ? "Teach mode"
+                            : targetMode === "practice"
+                              ? "Practice mode"
+                              : "Assistant mode";
+                    parts.push(`
+                        <div class="lh-mode-switch-pill">
+                            ${ICON.orb}<span>Switched to ${escapeHtml(modeTitle)}</span>
+                        </div>
                     `);
                     continue;
                 }
@@ -1409,6 +1466,9 @@ export class SidebarView {
     }
 
     private describeReadToolCall(name: string, args: Record<string, unknown>): string {
+        if (name === "siyuan_get_active_note") {
+            return "Read active SiYuan note";
+        }
         if (name === "siyuan_find_notes") {
             return `Searched notes: "${String(args.query ?? "") || "recent"}"`;
         }
@@ -1418,8 +1478,18 @@ export class SidebarView {
         if (name === "siyuan_read_note") {
             return `Read SiYuan note (${String(args.id ?? "").slice(0, 14)}...)`;
         }
+        if (name === "siyuan_view_image") {
+            return `Inspected image (${String(args.path ?? "").split("/").pop() || "image"})`;
+        }
+        if (name === "siyuan_view_drawing") {
+            const bid = String(args.blockId ?? "").trim();
+            return bid ? `Inspected freehand canvas (${bid.slice(-6)})` : "Inspected freehand canvas(es) in active note";
+        }
         if (name === "siyuan_list_notebooks") {
             return "Checked SiYuan notebooks";
+        }
+        if (name === "inspect_topic_mindset") {
+            return `Checked topic mindset: "${String(args.query ?? "")}"`;
         }
         return "Checked Knowledge Graph";
     }
@@ -1560,15 +1630,23 @@ export class SidebarView {
 
         const pendingQ = danglingQuestionOf(chat.messages);
         const activeProb = activeProblemOf(chat.messages);
+        const isPracticeMode = effectiveChatMode(chat) === "practice";
+        const hasPracticeHistory =
+            isPracticeMode &&
+            chat.messages.some(
+                (m) =>
+                    m.role === "assistant" &&
+                    m.content.some((b) => b.type === "toolCall" && b.name === "problem"),
+            );
         const scribbleFlag =
             this.questionDraft && pendingQ && this.questionDraft.toolCallId === pendingQ.toolCallId
                 ? `${this.questionDraft.scribbleOpen ? 1 : 0}:${this.questionDraft.scribbleExpanded ? 1 : 0}:${this.questionDraft.scribbleSnapshot ? 1 : 0}`
                 : "0";
         const nextKey = pendingQ
             ? `q:${chat.id}:${pendingQ.toolCallId}:${this.pausedQuestionToolCallId === pendingQ.toolCallId ? "paused" : "open"}:${scribbleFlag}`
-            : chat.kind === "practice" && activeProb
+            : isPracticeMode && activeProb
               ? `prob:${chat.id}:${activeProb.toolCallId}`
-              : chat.kind === "practice" && !activeProb && chat.messages.length > 0
+              : hasPracticeHistory && !activeProb
                 ? `next:${chat.id}`
                 : `idle:${chat.id}`;
 
@@ -1776,7 +1854,7 @@ export class SidebarView {
         }
 
         // 2. Active Practice Problem Card
-        if (chat.kind === "practice" && activeProb) {
+        if (isPracticeMode && activeProb) {
             const stmt = String(activeProb.input?.statement ?? "");
             this.questionSlotEl.innerHTML = `
                 <div class="lh-question-card">
@@ -1792,7 +1870,7 @@ export class SidebarView {
         }
 
         // 3. Practice between-problem Next button
-        if (chat.kind === "practice" && !activeProb && chat.messages.length > 0) {
+        if (hasPracticeHistory && !activeProb) {
             this.questionSlotEl.innerHTML = `
                 <div class="lh-next-problem-bar">
                     <button class="b3-button" type="button" data-action="next-problem">Next Problem →</button>
@@ -1818,10 +1896,13 @@ export class SidebarView {
         let hPath = blockId;
         let rawMarkdown = "";
         let fullExcerpt = "";
+        let isDocBlock = false;
         try {
             const match = await getBlockById(blockId);
             if (match) {
-                title = (match.content || match.hPath || blockId).slice(0, 80);
+                isDocBlock = match.type === "d" || match.id === match.rootId;
+                const cleanTitle = (match.content || "").trim();
+                title = (cleanTitle || (/<iframe\b/i.test(match.markdown || "") ? "Freehand Drawing" : match.hPath || blockId)).slice(0, 80);
                 hPath = match.hPath || blockId;
                 rawMarkdown = match.markdown || match.content || "";
                 fullExcerpt = rawMarkdown;
@@ -1835,7 +1916,33 @@ export class SidebarView {
         } catch {
             // Use block markdown from SQLite if exportMdContent fails on a leaf block
         }
-        if (!fullExcerpt) return false;
+
+        // Capture live freehand / whiteboard canvas snapshots from the referenced block or open document
+        const capturedDrawings: NoteImageAttachment[] = [];
+        const singleDrawing = await captureBlockDrawingSnapshot(blockId, "freehand-ref");
+        if (singleDrawing) {
+            capturedDrawings.push(singleDrawing);
+        } else if (isDocBlock || !rawMarkdown) {
+            const docDrawings = await captureAllEditorDrawingSnapshots(blockId, 4);
+            for (const d of docDrawings) {
+                capturedDrawings.push({ path: d.path, dataUrl: d.dataUrl });
+            }
+        }
+
+        if (capturedDrawings.length > 0) {
+            const cleanedExcerpt = fullExcerpt.replace(/<iframe[\s\S]*?<\/iframe>/gi, "").trim();
+            const drawingNote = `[Handwritten freehand drawing(s) attached as image: ${capturedDrawings.map((d) => d.path).join(", ")}]`;
+            fullExcerpt = cleanedExcerpt ? `${cleanedExcerpt}\n\n${drawingNote}` : drawingNote;
+            if (title === blockId) title = "Freehand Drawing";
+        }
+
+        // Also load embedded asset images for single-block references (up to 4 total images)
+        const remainingSlots = Math.max(0, 4 - capturedDrawings.length);
+        const assetPaths = !isDocBlock && remainingSlots > 0 ? extractAssetImagePaths(fullExcerpt).slice(0, remainingSlots) : [];
+        const assetImages = assetPaths.length > 0 ? await readSiyuanImages(assetPaths, remainingSlots) : [];
+        const allImages = [...capturedDrawings, ...assetImages];
+
+        if (!fullExcerpt && allImages.length === 0) return false;
 
         if (!chat.linkedDocId) {
             chat.linkedDocId = blockId;
@@ -1849,6 +1956,7 @@ export class SidebarView {
                 hPath,
                 markdownExcerpt: fullExcerpt,
                 passive,
+                images: allImages.length > 0 ? allImages : undefined,
             }),
         );
         return true;
@@ -1883,7 +1991,7 @@ export class SidebarView {
 
         // If we're in an active practice problem, route the message as practice thinking/solution
         const activeProb = activeProblemOf(chat.messages);
-        if (chat.kind === "practice" && activeProb) {
+        if (effectiveChatMode(chat) === "practice" && activeProb) {
             await this.runner.submitPracticeThinking(chat.id, payload.displayMarkdown);
             return;
         }
@@ -1960,7 +2068,7 @@ export class SidebarView {
                                 this.renderAllChat();
                             }
                         } else {
-                            const created = this.stores.chatStore.createChat({ title: "New Chat", kind: "teach" });
+                            const created = this.stores.chatStore.createChat({ title: "New Chat", kind: "auto" });
                             this.activeChatId = created.id;
                             this.chatViewDirty = true;
                             if (this.viewMode === "chats") {
@@ -1998,7 +2106,7 @@ export class SidebarView {
                 this.syncViewMode();
                 return;
             } else if (action === "new-chat") {
-                const created = this.stores.chatStore.createChat({ title: "New Chat", kind: "teach" });
+                const created = this.stores.chatStore.createChat({ title: "New Chat", kind: "auto" });
                 this.selectChat(created.id);
             } else if (action === "toggle-graph") {
                 this.viewMode = this.viewMode === "graph" ? "chat" : "graph";
@@ -2013,7 +2121,7 @@ export class SidebarView {
                 if (remaining.length > 0) {
                     this.activeChatId = remaining[0]!.id;
                 } else {
-                    const created = this.stores.chatStore.createChat({ title: "New Chat", kind: "teach" });
+                    const created = this.stores.chatStore.createChat({ title: "New Chat", kind: "auto" });
                     this.activeChatId = created.id;
                 }
                 this.renderAllChat();

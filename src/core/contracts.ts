@@ -186,7 +186,17 @@ export function titleFromPrompt(prompt: string): string {
 // ─── Native Message & Session Contracts ─────────────────────────────────────
 
 export type Phase3 = "probe" | "plan" | "teach";
-export type ChatKind = "teach" | "practice";
+export type ActiveChatMode = "assistant" | "teach" | "practice";
+export type ChatMode = "auto" | ActiveChatMode;
+export type ChatKind = ChatMode;
+
+export function effectiveChatMode(
+    record: Pick<ChatRecord, "kind" | "resolvedMode"> | null | undefined,
+): ActiveChatMode {
+    const kind = record?.kind ?? "auto";
+    if (kind === "auto") return record?.resolvedMode ?? "assistant";
+    return kind;
+}
 
 export interface TextContentBlock {
     type: "text";
@@ -305,6 +315,8 @@ export interface ChatRecord {
     messages: LhMessage[];
     sideNotes?: SideNoteThread[];
     kind?: ChatKind;
+    /** When `kind === "auto"`, tracks the currently inferred active mode */
+    resolvedMode?: ActiveChatMode;
     tree?: PlanTree;
     settings?: ChatSettings;
     /** Optional linked SiYuan note context when launched from a note */
@@ -319,6 +331,7 @@ export interface ChatSummary {
     createdAt: string;
     updatedAt: string;
     kind: ChatKind;
+    resolvedMode?: ActiveChatMode;
     messageCount: number;
     phase: Phase3;
     pendingQuestion: boolean;

@@ -19,15 +19,23 @@ import {
     Paperclip,
     Send,
     Settings,
+    Sparkles,
     Square,
+    Zap,
 } from "lucide";
 import { Protyle, showMessage, type App } from "siyuan";
-import type { NoteImageAttachment, UploadedFileAttachment } from "../core/contracts";
+import type {
+    ActiveChatMode,
+    ChatMode,
+    NoteImageAttachment,
+    UploadedFileAttachment,
+} from "../core/contracts";
 import { localStt } from "./local-stt";
 import { escapeHtml } from "./markdown";
 
 export interface ComposerPillsState {
-    modeLabel: string;
+    mode: ChatMode;
+    resolvedMode?: ActiveChatMode;
     modelLabel: string;
     mechanicLabel: string;
 }
@@ -52,6 +60,7 @@ export interface SiYuanBlockInputOptions {
     getModelGroups?: () => ModelPickerGroup[];
     getSttModelId?: () => string;
     onSelectModel?: (providerId: string, modelId: string) => void;
+    onSelectMode?: (mode: ChatMode) => void;
     onOpenSettings?: () => void;
     onToggleMode?: () => void;
     onCycleModel?: () => void;
@@ -89,8 +98,10 @@ const STOP_SQUARE_SVG = createElement(Square, {
 
 const ATTACH_FILE_SVG = createElement(Paperclip, svgOpts(15)).outerHTML;
 const FILE_CHIP_SVG = createElement(FileText, svgOpts(13)).outerHTML;
-const TEACH_ICON_SVG = createElement(BookOpen, svgOpts(15)).outerHTML;
-const PRACTICE_ICON_SVG = createElement(Dumbbell, svgOpts(15)).outerHTML;
+const AUTO_ICON_SVG = createElement(Sparkles, svgOpts(13)).outerHTML;
+const ASSISTANT_ICON_SVG = createElement(Zap, svgOpts(13)).outerHTML;
+const TEACH_ICON_SVG = createElement(BookOpen, svgOpts(13)).outerHTML;
+const PRACTICE_ICON_SVG = createElement(Dumbbell, svgOpts(13)).outerHTML;
 const QUIZ_ICON_SVG = createElement(ListChecks, svgOpts(15)).outerHTML;
 const EXPLAIN_ICON_SVG = createElement(MessageSquareText, svgOpts(15)).outerHTML;
 const MIC_ICON_SVG = createElement(Mic, svgOpts(15)).outerHTML;
@@ -114,6 +125,9 @@ export class SiYuanBlockInput {
     private pendingImages: NoteImageAttachment[] = [];
     private pendingFiles: UploadedFileAttachment[] = [];
     private modeBtnEl!: HTMLButtonElement;
+    private modeIconEl!: HTMLElement;
+    private modeLabelEl!: HTMLElement;
+    private modeMenuEl!: HTMLElement;
     private modelBtnEl!: HTMLButtonElement;
     private modelPillTextEl!: HTMLElement;
     private mechanicBtnEl!: HTMLButtonElement;
@@ -175,8 +189,8 @@ export class SiYuanBlockInput {
     }
 
     private mount(): void {
-        const pills = this.opts.getPillsState?.() ?? {
-            modeLabel: "Teach mode",
+        const pills: ComposerPillsState = this.opts.getPillsState?.() ?? {
+            mode: "auto",
             modelLabel: "No AI model",
             mechanicLabel: "Quiz",
         };
@@ -202,8 +216,10 @@ export class SiYuanBlockInput {
                         ${MIC_ICON_SVG}
                     </button>
                     <span class="lh-composer-sep" aria-hidden="true"></span>
-                    <button class="lh-composer-icon-btn lh-mode-btn" type="button" data-composer-action="toggle-mode" title="Mode: ${escapeHtml(pills.modeLabel)} (click to switch)">
-                        ${TEACH_ICON_SVG}
+                    <button class="lh-mode-trigger" type="button" data-composer-action="toggle-mode-menu" title="Choose mode">
+                        <span class="lh-mode-trigger__icon">${AUTO_ICON_SVG}</span>
+                        <span class="lh-mode-trigger__label">Auto</span>
+                        <span class="lh-mode-trigger__chev">${CHEVRON_DOWN_SVG}</span>
                     </button>
                     <button class="lh-composer-icon-btn lh-mechanic-btn" type="button" data-composer-action="toggle-mechanic" title="Quizzing: ${escapeHtml(pills.mechanicLabel)} (click to toggle)">
                         ${QUIZ_ICON_SVG}
@@ -223,10 +239,13 @@ export class SiYuanBlockInput {
                 </div>
             </div>
         `;
+        this.modeMenuEl = document.createElement("div");
+        this.modeMenuEl.className = "lh-mode-menu fn__none";
         this.modelMenuEl = document.createElement("div");
         this.modelMenuEl.className = "lh-model-menu fn__none";
 
         this.container.innerHTML = "";
+        this.container.appendChild(this.modeMenuEl);
         this.container.appendChild(this.modelMenuEl);
         this.container.appendChild(this.cardEl);
         this.protyleHostEl = this.cardEl.querySelector(".lh-composer-card__editor") as HTMLElement;
@@ -236,7 +255,9 @@ export class SiYuanBlockInput {
         this.voiceBarEl = this.cardEl.querySelector(".lh-voice-bar") as HTMLElement;
         this.voiceCanvasEl = this.cardEl.querySelector(".lh-voice-waveform") as HTMLCanvasElement;
         this.voiceStatusEl = this.cardEl.querySelector(".lh-voice-status") as HTMLElement;
-        this.modeBtnEl = this.cardEl.querySelector(".lh-mode-btn") as HTMLButtonElement;
+        this.modeBtnEl = this.cardEl.querySelector(".lh-mode-trigger") as HTMLButtonElement;
+        this.modeIconEl = this.cardEl.querySelector(".lh-mode-trigger__icon") as HTMLElement;
+        this.modeLabelEl = this.cardEl.querySelector(".lh-mode-trigger__label") as HTMLElement;
         this.mechanicBtnEl = this.cardEl.querySelector(".lh-mechanic-btn") as HTMLButtonElement;
         this.sideAgentBtnEl = this.cardEl.querySelector(".lh-side-agent-btn") as HTMLButtonElement;
         this.modelBtnEl = this.cardEl.querySelector(".lh-model-trigger") as HTMLButtonElement;
@@ -252,17 +273,55 @@ export class SiYuanBlockInput {
     public refreshPills(): void {
         const pills = this.opts.getPillsState?.();
         if (!pills) return;
-        const isPractice = pills.modeLabel.toLowerCase().includes("practice");
+        const mode = pills.mode ?? "auto";
+        const resolved = pills.resolvedMode;
         const isExplain = pills.mechanicLabel.toLowerCase().includes("explain");
 
         if (this.modeBtnEl) {
-            this.modeBtnEl.innerHTML = isPractice ? PRACTICE_ICON_SVG : TEACH_ICON_SVG;
-            this.modeBtnEl.classList.toggle("lh-composer-icon-btn--active", isPractice);
-            this.modeBtnEl.title = isPractice
-                ? "Practice Mode (click to switch to Teach)"
-                : "Teach Mode (click to switch to Practice)";
+            let iconSvg = AUTO_ICON_SVG;
+            let label = "Auto";
+            let isTinted = false;
+            let title = "Mode: Auto (infers Assistant, Teach, or Practice)";
+
+            if (mode === "auto") {
+                iconSvg = AUTO_ICON_SVG;
+                if (resolved === "teach") {
+                    label = "Auto · Teach";
+                    isTinted = true;
+                    title = "Mode: Auto (currently Teach — click to change)";
+                } else if (resolved === "practice") {
+                    label = "Auto · Practice";
+                    isTinted = true;
+                    title = "Mode: Auto (currently Practice — click to change)";
+                } else {
+                    label = "Auto";
+                    title = "Mode: Auto (defaults to Assistant — click to change)";
+                }
+            } else if (mode === "assistant") {
+                iconSvg = ASSISTANT_ICON_SVG;
+                label = "Assistant";
+                title = "Mode: Assistant (direct help with all tools — click to change)";
+            } else if (mode === "teach") {
+                iconSvg = TEACH_ICON_SVG;
+                label = "Teach";
+                isTinted = true;
+                title = "Mode: Teach (probe, plan & guided mastery — click to change)";
+            } else if (mode === "practice") {
+                iconSvg = PRACTICE_ICON_SVG;
+                label = "Practice";
+                isTinted = true;
+                title = "Mode: Practice (targeted problems & hints — click to change)";
+            }
+
+            if (this.modeIconEl) this.modeIconEl.innerHTML = iconSvg;
+            if (this.modeLabelEl) this.modeLabelEl.textContent = label;
+            this.modeBtnEl.classList.toggle("lh-mode-trigger--active", isTinted);
+            this.modeBtnEl.title = title;
         }
         if (this.mechanicBtnEl) {
+            const showMechanic =
+                mode === "teach" || (mode === "auto" && resolved !== "practice");
+            this.mechanicBtnEl.classList.toggle("fn__none", !showMechanic);
             this.mechanicBtnEl.innerHTML = isExplain ? EXPLAIN_ICON_SVG : QUIZ_ICON_SVG;
             this.mechanicBtnEl.classList.toggle("lh-composer-icon-btn--active", isExplain);
             this.mechanicBtnEl.title = isExplain
@@ -858,9 +917,104 @@ export class SiYuanBlockInput {
         this.syncActionButton(isEmpty);
     }
 
+    private closeModeMenu(): void {
+        this.modeMenuEl?.classList.add("fn__none");
+        this.modeBtnEl?.classList.remove("lh-mode-trigger--open");
+    }
+
     private closeModelMenu(): void {
         this.modelMenuEl?.classList.add("fn__none");
         this.modelBtnEl?.classList.remove("lh-model-trigger--open");
+    }
+
+    private closeAllMenus(): void {
+        this.closeModeMenu();
+        this.closeModelMenu();
+    }
+
+    private toggleModeMenu(): void {
+        const isOpen = !this.modeMenuEl.classList.contains("fn__none");
+        if (isOpen) {
+            this.closeModeMenu();
+            return;
+        }
+        this.closeModelMenu();
+
+        const pills = this.opts.getPillsState?.();
+        const activeMode: ChatMode = pills?.mode ?? "auto";
+        const resolved = pills?.resolvedMode;
+
+        const modeOptions: Array<{
+            id: ChatMode;
+            label: string;
+            desc: string;
+            icon: string;
+            badge?: string;
+        }> = [
+            {
+                id: "auto",
+                label: "Auto",
+                desc: "Infers Assistant, Teach, or Practice from your message",
+                icon: AUTO_ICON_SVG,
+                badge:
+                    activeMode === "auto" && resolved
+                        ? resolved === "teach"
+                            ? "Teach"
+                            : resolved === "practice"
+                              ? "Practice"
+                              : "Assistant"
+                        : undefined,
+            },
+            {
+                id: "assistant",
+                label: "Assistant",
+                desc: "Direct help with all tools, no larger learning goal",
+                icon: ASSISTANT_ICON_SVG,
+            },
+            {
+                id: "teach",
+                label: "Teach",
+                desc: "Diagnostic probe, structured plan, and guided mastery",
+                icon: TEACH_ICON_SVG,
+            },
+            {
+                id: "practice",
+                label: "Practice",
+                desc: "Targeted problems, hint ladder, and worked solutions",
+                icon: PRACTICE_ICON_SVG,
+            },
+        ];
+
+        this.modeMenuEl.innerHTML = `
+            <div class="lh-mode-menu__list">
+                ${modeOptions
+                    .map((opt) => {
+                        const isActive = opt.id === activeMode;
+                        return `
+                            <button type="button" class="lh-mode-menu__item ${
+                                isActive ? "lh-mode-menu__item--active" : ""
+                            }" data-mode-id="${opt.id}">
+                                <span class="lh-mode-menu__icon">${opt.icon}</span>
+                                <span class="lh-mode-menu__body">
+                                    <span class="lh-mode-menu__head">
+                                        <span class="lh-mode-menu__name">${escapeHtml(opt.label)}</span>
+                                        ${
+                                            opt.badge
+                                                ? `<span class="lh-mode-menu__badge">${escapeHtml(opt.badge)}</span>`
+                                                : ""
+                                        }
+                                    </span>
+                                    <span class="lh-mode-menu__desc">${escapeHtml(opt.desc)}</span>
+                                </span>
+                                <span class="lh-mode-menu__check">${isActive ? CHECK_SVG : ""}</span>
+                            </button>
+                        `;
+                    })
+                    .join("")}
+            </div>
+        `;
+        this.modeMenuEl.classList.remove("fn__none");
+        this.modeBtnEl?.classList.add("lh-mode-trigger--open");
     }
 
     private toggleModelMenu(): void {
@@ -874,6 +1028,7 @@ export class SiYuanBlockInput {
             this.closeModelMenu();
             return;
         }
+        this.closeModeMenu();
         const groups = this.opts.getModelGroups();
         const groupsHtml = groups
             .filter((g) => g.models.length > 0)
@@ -916,19 +1071,33 @@ export class SiYuanBlockInput {
     private bindEvents(): void {
         this.boundDocClick = (e: MouseEvent) => {
             if (!this.container.contains(e.target as Node)) {
-                this.closeModelMenu();
+                this.closeAllMenus();
             }
         };
         document.addEventListener("click", this.boundDocClick);
 
         this.boundDocKeydown = (e: KeyboardEvent) => {
-            if (e.key === "Escape" && !this.modelMenuEl.classList.contains("fn__none")) {
+            const modelOpen = !this.modelMenuEl.classList.contains("fn__none");
+            const modeOpen = !this.modeMenuEl.classList.contains("fn__none");
+            if (e.key === "Escape" && (modelOpen || modeOpen)) {
                 e.preventDefault();
                 e.stopPropagation();
-                this.closeModelMenu();
+                this.closeAllMenus();
             }
         };
         document.addEventListener("keydown", this.boundDocKeydown);
+
+        this.modeMenuEl.addEventListener("click", (e) => {
+            const target = e.target as HTMLElement;
+            const itemBtn = target.closest("[data-mode-id]") as HTMLElement | null;
+            if (!itemBtn) return;
+            e.preventDefault();
+            e.stopPropagation();
+            const nextMode = itemBtn.dataset.modeId as ChatMode;
+            this.closeModeMenu();
+            this.opts.onSelectMode?.(nextMode);
+            this.refreshPills();
+        });
 
         this.modelMenuEl.addEventListener("click", (e) => {
             const target = e.target as HTMLElement;
@@ -1038,23 +1207,25 @@ export class SiYuanBlockInput {
             e.stopPropagation();
             const act = btn.dataset.composerAction;
             if (act === "attach-file") {
-                this.closeModelMenu();
+                this.closeAllMenus();
                 this.fileInputEl?.click();
             } else if (act === "toggle-mic") {
-                this.closeModelMenu();
+                this.closeAllMenus();
                 void this.handleMicClick();
+            } else if (act === "toggle-mode-menu") {
+                this.toggleModeMenu();
             } else if (act === "toggle-mode") {
-                this.closeModelMenu();
+                this.closeAllMenus();
                 this.opts.onToggleMode?.();
                 this.refreshPills();
             } else if (act === "cycle-model") {
                 this.toggleModelMenu();
             } else if (act === "toggle-mechanic") {
-                this.closeModelMenu();
+                this.closeAllMenus();
                 this.opts.onToggleMechanic?.();
                 this.refreshPills();
             } else if (act === "toggle-side-agent") {
-                this.closeModelMenu();
+                this.closeAllMenus();
                 this.opts.onToggleSideAgent?.();
             }
         });

@@ -5,7 +5,10 @@
  */
 
 import {
+    effectiveChatMode,
     titleFromPrompt,
+    type ActiveChatMode,
+    type ChatMode,
     type ChatRecord,
     type LhAssistantMessage,
     type LhMessage,
@@ -39,6 +42,7 @@ import {
 import { extractFromChat } from "./extraction";
 import { resolveModelConfig, streamModelStep } from "./llm-client";
 import {
+    buildAssistantSystemPrompt,
     buildPracticeSystemPrompt,
     buildProberSystemPrompt,
     buildTeacherSystemPrompt,
@@ -46,9 +50,11 @@ import {
     VISUAL_EXPLANATION_DOCTRINE,
 } from "./prompts";
 import {
+    createAssistantQuestionTools,
     createPracticeToolSet,
     createQuestionTools,
     healToolRecord,
+    modeSwitchTool,
     planTools,
     probeDoneTool,
     proberGraphTools,
@@ -212,12 +218,16 @@ export class SessionRunner {
         parts.push(`\n## Live Main Agent Runtime State\n${runtimeLines.join("\n")}`);
 
         if (record) {
-            const phase =
-                record.kind === "practice"
-                    ? "Practice"
-                    : hasProbeDone(record.messages)
-                      ? "Teacher"
-                      : "Prober";
+            const activeMode = effectiveChatMode(record);
+            const rawPhase =
+                activeMode === "assistant"
+                    ? "Assistant"
+                    : activeMode === "practice"
+                      ? "Practice"
+                      : hasProbeDone(record.messages)
+                        ? "Teacher"
+                        : "Prober";
+            const phase = (record.kind ?? "auto") === "auto" ? `Auto (${rawPhase})` : rawPhase;
             const metaLines: string[] = [
                 `- Session title: ${record.title}`,
                 `- Phase: ${phase}`,
@@ -245,7 +255,7 @@ export class SessionRunner {
             }
 
             // Active Practice Problem
-            const activeProb = record.kind === "practice" ? activeProblemOf(record.messages) : null;
+            const activeProb = activeMode === "practice" ? activeProblemOf(record.messages) : null;
             if (activeProb) {
                 const stmt = String(activeProb.input?.statement ?? "");
                 if (stmt) {
@@ -833,10 +843,48 @@ export class SessionRunner {
         this.emit(chatId);
     }
 
+    /** Switch a chat's mode in-place, cleanly dismissing any open question card or active practice problem. */
+    public setChatMode(chatId: string, nextMode: ChatMode): void {
+        if (this.getState(chatId).busy) {
+            this.abortTurn(chatId);
+        }
+        const record = this.deps.chatStore.getChat(chatId);
+        if (!record) return;
+
+        const currentKind = record.kind ?? "auto";
+        if (currentKind === nextMode && (nextMode !== "auto" || !record.resolvedMode)) {
+            return;
+        }
+
+        const pending = danglingQuestionOf(record.messages);
+        if (pending) {
+            const qd = buildQuestionDataFromToolCall(pending.toolCallId, pending.tool, pending.input);
+            const ans = dismissedAnswer(qd.kind, qd.question);
+            record.messages.push(newAnswerResult(pending.toolCallId, pending.tool, ans));
+        }
+
+        if (nextMode !== "practice") {
+            const activeProb = activeProblemOf(record.messages);
+            if (activeProb) {
+                const [synthAssist, synthResult] = concludedByDismissalPair(activeProb.toolCallId);
+                record.messages.push(synthAssist, synthResult);
+            }
+        }
+
+        record.kind = nextMode;
+        record.resolvedMode = undefined;
+        this.deps.chatStore.saveChat(record);
+        this.emit(chatId);
+    }
+
     /** Build the active toolset and system prompt for a session's current state. */
     private composeAgentForTurn(
         record: ChatRecord,
-        onProbeConcluded: () => void,
+        opts: {
+            allowModeSwitch: boolean;
+            onProbeConcluded: () => void;
+            onModeSwitched: (nextMode: ActiveChatMode) => void;
+        },
     ): { systemPrompt: string; tools: Record<string, AgentToolDefinition> } {
         const settings = this.deps.settingsStore.get();
         const mechanic = record.settings?.quizzingMechanic ?? settings.quizzingMechanic;
@@ -847,14 +895,41 @@ export class SessionRunner {
             graphStore: this.deps.graphStore,
         };
 
-        if (record.kind === "practice") {
+        const activeMode = effectiveChatMode(record);
+        const autoRouting = (record.kind ?? "auto") === "auto" && opts.allowModeSwitch;
+        const modeTools = autoRouting
+            ? modeSwitchTool({
+                  chatId: record.id,
+                  chatStore: this.deps.chatStore,
+                  currentMode: activeMode,
+                  onModeSwitched: opts.onModeSwitched,
+              })
+            : {};
+
+        if (activeMode === "assistant") {
+            const tools = healToolRecord({
+                ...createAssistantQuestionTools(),
+                ...siyuanNoteTools(),
+                ...(settings.graphToolsEnabled ? proberGraphTools(graphDeps) : {}),
+                ...modeTools,
+            });
             return {
-                systemPrompt: buildPracticeSystemPrompt({ proactiveNotes, manglish }),
-                tools: createPracticeToolSet({
-                    chatId: record.id,
-                    chatStore: this.deps.chatStore,
-                    graphDeps,
-                    graphNodes: () => getGraph(this.deps.graphStore).nodes,
+                systemPrompt: buildAssistantSystemPrompt({ manglish, autoRouting }),
+                tools,
+            };
+        }
+
+        if (activeMode === "practice") {
+            return {
+                systemPrompt: buildPracticeSystemPrompt({ proactiveNotes, manglish, autoRouting }),
+                tools: healToolRecord({
+                    ...createPracticeToolSet({
+                        chatId: record.id,
+                        chatStore: this.deps.chatStore,
+                        graphDeps,
+                        graphNodes: () => getGraph(this.deps.graphStore).nodes,
+                    }),
+                    ...modeTools,
                 }),
             };
         }
@@ -873,13 +948,14 @@ export class SessionRunner {
                 ...probeDoneTool({
                     chatId: record.id,
                     chatStore: this.deps.chatStore,
-                    onProbeConcluded,
+                    onProbeConcluded: opts.onProbeConcluded,
                 }),
                 ...siyuanNoteTools(),
                 ...(settings.graphToolsEnabled ? proberGraphTools(graphDeps) : {}),
+                ...modeTools,
             });
             return {
-                systemPrompt: buildProberSystemPrompt({ proactiveNotes, mechanic, manglish }),
+                systemPrompt: buildProberSystemPrompt({ proactiveNotes, mechanic, manglish, autoRouting }),
                 tools,
             };
         }
@@ -895,9 +971,10 @@ export class SessionRunner {
             }),
             ...siyuanNoteTools(),
             ...(settings.graphToolsEnabled ? proberGraphTools(graphDeps) : {}),
+            ...modeTools,
         });
         return {
-            systemPrompt: buildTeacherSystemPrompt({ proactiveNotes, mechanic, manglish }),
+            systemPrompt: buildTeacherSystemPrompt({ proactiveNotes, mechanic, manglish, autoRouting }),
             tools,
         };
     }
@@ -911,6 +988,7 @@ export class SessionRunner {
         this.setState(chatId, { busy: true, streamingMessage: null, activeToolStatus: null, error: null });
 
         let probeJustConcluded = false;
+        let modeSwitchedThisTurn = false;
 
         try {
             const settings = this.deps.settingsStore.get();
@@ -923,8 +1001,14 @@ export class SessionRunner {
                 if (!record) break;
 
                 const config = resolveModelConfig(settings, record.settings);
-                const { systemPrompt, tools } = this.composeAgentForTurn(record, () => {
-                    probeJustConcluded = true;
+                const { systemPrompt, tools } = this.composeAgentForTurn(record, {
+                    allowModeSwitch: !modeSwitchedThisTurn,
+                    onProbeConcluded: () => {
+                        probeJustConcluded = true;
+                    },
+                    onModeSwitched: () => {
+                        modeSwitchedThisTurn = true;
+                    },
                 });
 
                 const assistantMsg = await streamModelStep({
@@ -957,6 +1041,8 @@ export class SessionRunner {
                 }
 
                 let pausedOnTerminalTool = false;
+                let dismissProblemAfterBatch: string | null = null;
+                let requestedImagesDocId: string | null = null;
                 const requestedImages: NoteImageAttachment[] = [];
 
                 for (const call of toolCalls) {
@@ -990,8 +1076,8 @@ export class SessionRunner {
                     const result = await tool.execute(call.id, preparedArgs);
                     if (ctrl.signal.aborted) break;
 
-                    // Sync any out-of-band mutations performed by the tool (e.g. plan_init -> saveTree)
-                    // so saving the toolResult below never overwrites the updated plan tree or side notes.
+                    // Sync any out-of-band mutations performed by the tool (e.g. plan_init -> saveTree, switch_mode -> resolvedMode)
+                    // so saving the toolResult below never overwrites the updated plan tree, mode, or side notes.
                     const latestAfterTool = this.deps.chatStore.getChat(chatId);
                     if (latestAfterTool) {
                         if (latestAfterTool.tree) {
@@ -1000,6 +1086,7 @@ export class SessionRunner {
                         if (latestAfterTool.sideNotes) {
                             freshRecord.sideNotes = latestAfterTool.sideNotes;
                         }
+                        freshRecord.resolvedMode = latestAfterTool.resolvedMode;
                     }
 
                     if (result.terminal && !result.isError) {
@@ -1035,7 +1122,18 @@ export class SessionRunner {
                         timestamp: Date.now(),
                     };
                     freshRecord.messages.push(toolResultMsg);
-                    this.deps.chatStore.saveChat(freshRecord);
+                    if (call.name === "switch_mode" && !result.isError) {
+                        const dismissProbId = (
+                            result.details as { dismissActiveProblemId?: string } | undefined
+                        )?.dismissActiveProblemId;
+                        if (dismissProbId) {
+                            dismissProblemAfterBatch = dismissProbId;
+                        }
+                        this.deps.chatStore.saveChat(freshRecord);
+                        this.emit(chatId);
+                    } else {
+                        this.deps.chatStore.saveChat(freshRecord);
+                    }
 
                     if (call.name === "siyuan_view_image" && !result.isError) {
                         const img = (result.details as { image?: NoteImageAttachment } | undefined)?.image;
@@ -1043,15 +1141,38 @@ export class SessionRunner {
                             requestedImages.push(img);
                         }
                     }
+
+                    if (call.name === "siyuan_view_drawing" && !result.isError) {
+                        const details = result.details as
+                            | { docId?: string; images?: NoteImageAttachment[] }
+                            | undefined;
+                        if (details?.docId && !requestedImagesDocId) {
+                            requestedImagesDocId = details.docId;
+                        }
+                        if (Array.isArray(details?.images)) {
+                            for (const img of details.images) {
+                                if (img?.path && img?.dataUrl) {
+                                    requestedImages.push(img);
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if (!ctrl.signal.aborted && !pausedOnTerminalTool && dismissProblemAfterBatch) {
+                    const [synthAssist, synthResult] = concludedByDismissalPair(dismissProblemAfterBatch);
+                    freshRecord.messages.push(synthAssist, synthResult);
+                    this.deps.chatStore.saveChat(freshRecord);
+                    this.emit(chatId);
                 }
 
                 if (!ctrl.signal.aborted && !pausedOnTerminalTool && requestedImages.length > 0) {
                     freshRecord.messages.push(
                         newSiyuanNoteContextMessage({
-                            docId: requestedImages[0]!.path,
+                            docId: requestedImagesDocId || requestedImages[0]!.path,
                             title: requestedImages.map((i) => i.path.split("/").pop() || i.path).join(", "),
                             hPath: requestedImages[0]!.path,
-                            markdownExcerpt: `Requested image(s): ${requestedImages.map((i) => i.path).join(", ")}`,
+                            markdownExcerpt: `Requested visual image(s) / freehand drawing(s): ${requestedImages.map((i) => i.path).join(", ")}`,
                             images: requestedImages,
                         }),
                     );
@@ -1088,13 +1209,13 @@ export class SessionRunner {
             }
         }
 
-        // Background Knowledge Graph Extraction if enabled and in teacher mode
+        // Background Knowledge Graph Extraction — ONLY in Teach mode (explicit or Auto -> Teach)
         if (ctrl.signal.aborted) return;
         const finalRecord = this.deps.chatStore.getChat(chatId);
         const settings = this.deps.settingsStore.get();
         if (
             finalRecord &&
-            finalRecord.kind !== "practice" &&
+            effectiveChatMode(finalRecord) === "teach" &&
             hasProbeDone(finalRecord.messages) &&
             settings.autoExtractGraph
         ) {

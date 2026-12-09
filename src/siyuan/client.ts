@@ -544,6 +544,123 @@ export async function captureBlockDrawingSnapshot(
     return null;
 }
 
+export interface EditorDrawingBlockInfo {
+    blockId: string;
+    index: number;
+    kind: "iframe-svg" | "iframe-canvas" | "canvas";
+    hasInk: boolean;
+}
+
+function findOpenProtyleForDoc(docId?: string): HTMLElement | null {
+    if (typeof document === "undefined") return null;
+    const visibleProtyles = Array.from(document.querySelectorAll(".protyle:not(.fn__none)")) as HTMLElement[];
+    if (visibleProtyles.length === 0) return null;
+
+    if (docId) {
+        const escapedId = typeof CSS !== "undefined" && CSS.escape ? CSS.escape(docId) : docId.replace(/"/g, '\\"');
+        // Prefer an open Protyle whose document root matches docId (active window first)
+        const matchingTitle =
+            visibleProtyles.find(
+                (p) =>
+                    p.closest(".layout__wnd--active") &&
+                    (p.querySelector(".protyle-title") as HTMLElement | null)?.dataset?.nodeId === docId,
+            ) ??
+            visibleProtyles.find(
+                (p) => (p.querySelector(".protyle-title") as HTMLElement | null)?.dataset?.nodeId === docId,
+            );
+        if (matchingTitle) return matchingTitle;
+
+        // Fallback: open Protyle containing that block ID
+        const matchingBlock = visibleProtyles.find((p) => Boolean(p.querySelector(`[data-node-id="${escapedId}"]`)));
+        if (matchingBlock) return matchingBlock;
+        return null;
+    }
+
+    return (
+        (document.querySelector(".layout__wnd--active .protyle:not(.fn__none)") as HTMLElement | null) ??
+        (document.querySelector(".layout__center .protyle:not(.fn__none)") as HTMLElement | null) ??
+        visibleProtyles[0] ??
+        null
+    );
+}
+
+/**
+ * List live freehand / whiteboard drawing blocks currently rendered inside an open SiYuan Protyle editor
+ * (such as `siyuan-perfect-freehand` iframe blocks or direct `<canvas>` blocks).
+ */
+export function listEditorDrawingBlocks(docId?: string): EditorDrawingBlockInfo[] {
+    const protyle = findOpenProtyleForDoc(docId);
+    if (!protyle) return [];
+    const wysiwyg = (protyle.querySelector(".protyle-wysiwyg") as HTMLElement | null) ?? protyle;
+
+    const results: EditorDrawingBlockInfo[] = [];
+    const seen = new Set<string>();
+
+    const candidates = Array.from(wysiwyg.querySelectorAll("iframe, canvas")) as HTMLElement[];
+    for (const el of candidates) {
+        const blockEl = el.closest("[data-node-id]") as HTMLElement | null;
+        const blockId = blockEl?.dataset?.nodeId;
+        if (!blockId || seen.has(blockId)) continue;
+
+        if (el.tagName === "IFRAME") {
+            const iframe = el as HTMLIFrameElement;
+            try {
+                const doc = iframe.contentDocument;
+                if (!doc) continue;
+                const svg = (doc.querySelector("svg#canvas") ?? doc.querySelector("svg")) as SVGSVGElement | null;
+                if (svg) {
+                    const strokesGroup = (svg.querySelector("#strokes-group") as SVGGElement | null) ?? svg;
+                    let hasInk = false;
+                    try {
+                        const bbox = strokesGroup.getBBox();
+                        hasInk = Boolean(bbox && bbox.width > 0 && bbox.height > 0);
+                    } catch {
+                        hasInk = false;
+                    }
+                    seen.add(blockId);
+                    results.push({ blockId, index: results.length + 1, kind: "iframe-svg", hasInk });
+                    continue;
+                }
+                const innerCanvas = doc.querySelector("canvas") as HTMLCanvasElement | null;
+                if (innerCanvas && innerCanvas.width > 0 && innerCanvas.height > 0) {
+                    seen.add(blockId);
+                    results.push({ blockId, index: results.length + 1, kind: "iframe-canvas", hasInk: true });
+                }
+            } catch {
+                // Cross-origin iframe; ignore
+            }
+        } else if (el.tagName === "CANVAS") {
+            const canvas = el as HTMLCanvasElement;
+            if (canvas.width > 0 && canvas.height > 0) {
+                seen.add(blockId);
+                results.push({ blockId, index: results.length + 1, kind: "canvas", hasInk: true });
+            }
+        }
+    }
+
+    return results;
+}
+
+/**
+ * Capture live PNG snapshots of all freehand / whiteboard drawing blocks currently rendered
+ * in the open SiYuan editor for `docId` (or the active open note if omitted).
+ */
+export async function captureAllEditorDrawingSnapshots(
+    docId?: string,
+    maxCount = 4,
+): Promise<Array<{ blockId: string; path: string; dataUrl: string }>> {
+    const blocks = listEditorDrawingBlocks(docId);
+    const out: Array<{ blockId: string; path: string; dataUrl: string }> = [];
+    for (const blk of blocks) {
+        if (out.length >= maxCount) break;
+        const snap = await captureBlockDrawingSnapshot(blk.blockId, "freehand");
+        if (snap) {
+            out.push({ blockId: blk.blockId, path: snap.path, dataUrl: snap.dataUrl });
+        }
+    }
+    return out;
+}
+
 /**
  * Insert Markdown into the currently active SiYuan note at the user's last cursor/selection position.
  * Uses SiYuan's official `insertContent` API (which remembers the editor range even after focus moves

@@ -7,15 +7,16 @@
  * 2. Importing any SiYuan Note (by docId) directly into the Knowledge Graph (`importSiyuanNoteToGraph`)
  */
 
-import type {
-    AuditVerdicts,
-    CoverageEntry,
-    EmissionStats,
-    ExtractedChain,
-    ExtractedProposition,
-    LhMessage,
-    SessionFindings,
-    SideNoteThread,
+import {
+    effectiveChatMode,
+    type AuditVerdicts,
+    type CoverageEntry,
+    type EmissionStats,
+    type ExtractedChain,
+    type ExtractedProposition,
+    type LhMessage,
+    type SessionFindings,
+    type SideNoteThread,
 } from "../core/contracts";
 import { batchRuns, coverageOf, messageViewLines, type CoverageSlot } from "../core/coverage";
 import {
@@ -355,7 +356,10 @@ export async function extractFromChat(
     opts: { forceAllUncovered?: boolean } = {},
 ): Promise<EmissionStats> {
     const chat = deps.chatStore.getChat(chatId);
-    if (!chat || chat.kind === "practice") return { nodes: 0, chains: 0 };
+    if (!chat) return { nodes: 0, chains: 0 };
+    const activeMode = effectiveChatMode(chat);
+    if (activeMode === "practice") return { nodes: 0, chains: 0 };
+    if (!opts.forceAllUncovered && activeMode !== "teach") return { nodes: 0, chains: 0 };
 
     const settings = deps.settingsStore.get();
     const budget = Math.max(256, settings.extractionChunkTokens || 2048);

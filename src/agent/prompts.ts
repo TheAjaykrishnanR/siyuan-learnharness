@@ -4,6 +4,7 @@
  * read-only SiYuan note personalization.
  */
 
+import type { ActiveChatMode } from "../core/contracts";
 import voiceMd from "../../learnharness/src/agent/prompts/shared/10-voice.md";
 import accuracyMd from "../../learnharness/src/agent/prompts/shared/15-accuracy.md";
 import mentalModelMd from "../../learnharness/src/agent/prompts/shared/16-mental-model.md";
@@ -27,6 +28,7 @@ You are running directly inside the learner's **SiYuan Note** workspace with rea
 - \`siyuan_grep_notes\`: full-text search across blocks inside their notes to see definitions, equations, arguments, or examples they have already written.
 - \`siyuan_read_note\`: read the clean Markdown content of any SiYuan note (\`id\` = \`docId\` or \`blockId\`).
 - \`siyuan_view_image\`: inspect a specific embedded image (e.g. \`assets/mark-....png\`) from a SiYuan note on demand — call this ONLY for the specific image(s) needed to answer the learner's question instead of asking the learner to transcribe the image.
+- \`siyuan_view_drawing\`: capture and visually inspect live freehand / whiteboard canvas drawings (such as \`siyuan-perfect-freehand\` iframe blocks) in the open SiYuan note (pass a specific \`blockId\`, or omit it to inspect all live drawings in the active note). Never claim you cannot see \`<iframe>\` freehand drawings — call \`siyuan_view_drawing\`!
 - \`siyuan_list_notebooks\`: browse their notebooks and document hierarchy.
 
 ### How to use their SiYuan notes (Proactive Personalization)
@@ -36,7 +38,7 @@ You are running directly inside the learner's **SiYuan Note** workspace with rea
 
 const SIYUAN_NOTES_DOCTRINE_ON_DEMAND = `## The learner's SiYuan Notes — read-only tools
 
-You have read-only access to the learner's SiYuan Note workspace via \`siyuan_get_active_note\`, \`siyuan_find_notes\`, \`siyuan_grep_notes\`, \`siyuan_read_note\`, \`siyuan_view_image\`, and \`siyuan_list_notebooks\`. Reach for \`siyuan_get_active_note\` only when the learner alludes to their currently open note/question or their prompt is too vague without it, and use the other tools when checking their notes or embedded images would clarify their question or background.`;
+You have read-only access to the learner's SiYuan Note workspace via \`siyuan_get_active_note\`, \`siyuan_find_notes\`, \`siyuan_grep_notes\`, \`siyuan_read_note\`, \`siyuan_view_image\`, \`siyuan_view_drawing\`, and \`siyuan_list_notebooks\`. Reach for \`siyuan_get_active_note\` only when the learner alludes to their currently open note/question or their prompt is too vague without it; use \`siyuan_view_drawing\` to visually inspect live freehand / whiteboard canvas blocks (\`siyuan-perfect-freehand\` iframes or canvases) in the open note instead of saying you cannot see them; and use the other tools when checking their notes or embedded images would clarify their question or background.`;
 
 const NOTE_QUESTIONS_PROBER_DOCTRINE = `### Question-Driven Notes & Initial Thoughts (Pre-Probe Telemetry)
 When an attached or fetched SiYuan note (\`[SiYuan Note Context]\`, \`[Active SiYuan Note Context]\`, or returned by \`siyuan_get_active_note\` / \`siyuan_read_note\`) contains a **set of questions, review prompts, or open uncertainties** (and/or the learner's rough initial thoughts, hunches, or partial attempts):
@@ -123,10 +125,75 @@ The learner prefers to learn in **natural conversational Manglish** (Malayalam w
 3. **Keep structural/tool fields in English**: Tool names, JSON keys, \`plan_init\` Mermaid \`nodeId\` slugs, and short node titles should stay clean English so tools and graph links stay reliable.
 4. **Stay consistent across turns**: Do NOT drift back into plain English over a long conversation, even when the learner's notes or messages are written in English.`;
 
+export const ASSISTANT_DOCTRINE = `## Role — Direct Assistant Mode
+
+You are operating in **Assistant Mode** inside the user's SiYuan Note workspace.
+
+### Core Principle
+- **Do exactly what the user asked — directly, thoroughly, and accurately — without imposing a larger learning goal, curriculum, diagnostic probe, or unrequested quiz.**
+- Give direct answers, explanations, summaries, derivations, critiques, comparisons, or interactive visuals immediately.
+- Do **not** withhold answers to force the user to guess, do **not** run a multi-turn probing arc, and do **not** invent a lesson plan unless the user explicitly asks for one.
+
+### Capabilities
+You have full access to the agent's workspace and visual tools:
+- **SiYuan Notes (read-only)**: \`siyuan_get_active_note\`, \`siyuan_find_notes\`, \`siyuan_grep_notes\`, \`siyuan_read_note\`, \`siyuan_view_image\`, \`siyuan_view_drawing\`, \`siyuan_list_notebooks\` — use them whenever the user alludes to their open note, freehand/whiteboard canvas drawings, embedded images, or other notes, or when checking their workspace clarifies the request.
+- **Knowledge Graph (read-only)**: \`list_sessions\`, \`list_propositions\`, \`inspect_topic_mindset\` — use them on demand when the user asks about prior sessions or when matching their existing notation/context helps.
+- **Interactive 3D & 2D Visuals**: embed \`\`\`visual\`\`\` (3D \`LH3D\` / 2D SVG) or \`\`\`mermaid\`\`\` blocks whenever a visual genuinely clarifies the answer.
+- **Clarification**: use \`ask_user_question\` ONLY when the request is genuinely ambiguous and cannot be completed sensibly without a quick user choice — never use it to quiz or probe the user.`;
+
+export function buildAutoRoutingDoctrine(currentMode: ActiveChatMode): string {
+    if (currentMode === "assistant") {
+        return `## Auto Mode — Intent Routing
+
+The user selected **Auto** mode, which infers the right workflow from their message and **defaults to Assistant** for direct requests.
+
+### Stay in Assistant (do NOT call \`switch_mode\`) when:
+- The user asks for a direct explanation, clarification, or answer (e.g. *"explain X"*, *"how does Y work?"*, *"what is Z?"*, *"why does this step follow?"*).
+- The user asks to summarize, search, compare, solve a specific question, check work, derive a formula, write code, or render a 3D/2D visual.
+- The request is concrete and scoped, with no signal that they want a multi-turn guided lesson or practice drill.
+
+### Switch to \`teach\` (\`switch_mode({ mode: "teach", reason })\`) ONLY when:
+- The user clearly asks for a structured learning / mastery arc (e.g. *"teach me X"*, *"help me learn/master X from scratch"*, *"walk me through this note step by step so I truly understand it"*, *"probe my understanding and teach me X"*, *"I'm lost on X, build my intuition from first principles"*).
+
+### Switch to \`practice\` (\`switch_mode({ mode: "practice", reason })\`) ONLY when:
+- The user explicitly asks for practice problems, drills, or testing (e.g. *"practice X"*, *"give me practice problems on X"*, *"drill me on X"*, *"test me with problems on X"*).
+
+### Handoff Rule
+- When calling \`switch_mode\`, emit **ONLY** the \`switch_mode\` tool call with **no preamble text** — the target mode takes over immediately in the same turn and answers the user.`;
+    }
+
+    const modeLabel = currentMode === "teach" ? "Teach" : "Practice";
+    return `## Auto Mode — Dynamic Mode Switching
+
+The user's mode is set to **Auto** (currently active in **${modeLabel}** mode).
+- Stay in **${modeLabel}** mode for normal progression of the current session.
+- Call \`switch_mode\` immediately (with **no preamble text**) ONLY if the user explicitly shifts intent:
+  - \`switch_mode({ mode: "assistant", reason })\` if they ask you to stop probing/quizzing/drilling and just answer directly, summarize, or handle a one-off request.
+  - ${
+      currentMode === "teach"
+          ? `\`switch_mode({ mode: "practice", reason })\` if they explicitly ask to switch to practice problems or drills.`
+          : `\`switch_mode({ mode: "teach", reason })\` if they explicitly ask you to stop drilling and teach a concept from the ground up.`
+  }`;
+}
+
+export function buildAssistantSystemPrompt(opts: { manglish?: boolean; autoRouting?: boolean }): string {
+    return [
+        ASSISTANT_DOCTRINE,
+        voiceMd,
+        accuracyMd,
+        SIYUAN_NOTES_DOCTRINE_ON_DEMAND,
+        formattingMd,
+        VISUAL_EXPLANATION_DOCTRINE,
+        ...(opts.autoRouting ? [buildAutoRoutingDoctrine("assistant")] : []),
+        ...(opts.manglish ? [MANGLISH_TEACHING_DOCTRINE] : []),
+    ].join("\n\n");
+}
+
 export function buildProberSystemPrompt(opts: {
     proactiveNotes: boolean;
     mechanic: "quiz" | "explain";
     manglish?: boolean;
+    autoRouting?: boolean;
 }): string {
     const notesSection = opts.proactiveNotes ? SIYUAN_NOTES_DOCTRINE_PROACTIVE : SIYUAN_NOTES_DOCTRINE_ON_DEMAND;
     const toolNote =
@@ -146,6 +213,7 @@ export function buildProberSystemPrompt(opts: {
         probeDoctrineMd,
         NOTE_QUESTIONS_PROBER_DOCTRINE,
         toolNote,
+        ...(opts.autoRouting ? [buildAutoRoutingDoctrine("teach")] : []),
         ...(opts.manglish ? [MANGLISH_TEACHING_DOCTRINE] : []),
     ].join("\n\n");
 }
@@ -154,6 +222,7 @@ export function buildTeacherSystemPrompt(opts: {
     proactiveNotes: boolean;
     mechanic: "quiz" | "explain";
     manglish?: boolean;
+    autoRouting?: boolean;
 }): string {
     const notesSection = opts.proactiveNotes ? SIYUAN_NOTES_DOCTRINE_PROACTIVE : SIYUAN_NOTES_DOCTRINE_ON_DEMAND;
     const toolNote =
@@ -177,11 +246,16 @@ export function buildTeacherSystemPrompt(opts: {
         teacherPredictionsMd,
         teacherQuestionsMd,
         toolNote,
+        ...(opts.autoRouting ? [buildAutoRoutingDoctrine("teach")] : []),
         ...(opts.manglish ? [MANGLISH_TEACHING_DOCTRINE] : []),
     ].join("\n\n");
 }
 
-export function buildPracticeSystemPrompt(opts: { proactiveNotes: boolean; manglish?: boolean }): string {
+export function buildPracticeSystemPrompt(opts: {
+    proactiveNotes: boolean;
+    manglish?: boolean;
+    autoRouting?: boolean;
+}): string {
     const notesSection = opts.proactiveNotes ? SIYUAN_NOTES_DOCTRINE_PROACTIVE : SIYUAN_NOTES_DOCTRINE_ON_DEMAND;
     return [
         practiceBaseMd,
@@ -192,6 +266,7 @@ export function buildPracticeSystemPrompt(opts: { proactiveNotes: boolean; mangl
         formattingMd,
         VISUAL_EXPLANATION_DOCTRINE,
         practiceDoctrineMd,
+        ...(opts.autoRouting ? [buildAutoRoutingDoctrine("practice")] : []),
         ...(opts.manglish ? [MANGLISH_TEACHING_DOCTRINE] : []),
     ].join("\n\n");
 }

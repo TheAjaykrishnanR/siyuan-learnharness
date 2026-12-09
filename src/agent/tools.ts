@@ -11,6 +11,7 @@ import {
     CONCLUDE_ACK_TEXT,
     PROBE_DONE_ACK_TEXT,
     probeDoneInputSchema,
+    type ActiveChatMode,
     type GraphNode,
 } from "../core/contracts";
 import { healEncodedArguments } from "../core/argument-heal";
@@ -38,10 +39,13 @@ import {
 } from "../core/question-core";
 import { Type, validateSchema, type TSchema } from "../core/schema";
 import {
+    captureAllEditorDrawingSnapshots,
+    captureBlockDrawingSnapshot,
     findNotes,
     getActiveSiyuanDocId,
     grepNotes,
     listDocsByPath,
+    listEditorDrawingBlocks,
     listNotebooks,
     readNoteMarkdown,
     readSiyuanImageDataUrl,
@@ -260,9 +264,19 @@ export function siyuanNoteTools(): Record<string, AgentToolDefinition> {
                         endLine < total
                             ? `\n\n[Showing lines ${startLine}-${endLine} of ${total} from "${exported.hPath}". Pass offset=${endLine + 1} to read more.]`
                             : `\n\n[End of note "${exported.hPath}" (${total} lines total).]`;
+                    const drawings = listEditorDrawingBlocks(exported.id);
+                    const drawingsNote =
+                        drawings.length > 0
+                            ? `\n\n[Live freehand/whiteboard drawings detected in this open note: ${drawings
+                                  .map(
+                                      (d) =>
+                                          `blockId="${d.blockId}" (#${d.index}${d.hasInk ? "" : ", currently blank"})`,
+                                  )
+                                  .join(", ")}. Call siyuan_view_drawing({ blockId }) or siyuan_view_drawing({}) to inspect them visually.]`
+                            : "";
                     return {
-                        text: `# SiYuan Note: ${exported.hPath} (id: ${exported.id})\n\n${numbered}${footer}`,
-                        details: { id: exported.id, hPath: exported.hPath, totalLines: total },
+                        text: `# SiYuan Note: ${exported.hPath} (id: ${exported.id})\n\n${numbered}${footer}${drawingsNote}`,
+                        details: { id: exported.id, hPath: exported.hPath, totalLines: total, drawingCount: drawings.length },
                     };
                 } catch (err: any) {
                     return { text: `Error reading SiYuan note: ${err?.message ?? String(err)}`, isError: true };
@@ -307,9 +321,19 @@ export function siyuanNoteTools(): Record<string, AgentToolDefinition> {
                         endLine < total
                             ? `\n\n[Showing lines ${startLine}-${endLine} of ${total} from active note "${exported.hPath}". Pass offset=${endLine + 1} to read more.]`
                             : `\n\n[End of active note "${exported.hPath}" (${total} lines total).]`;
+                    const drawings = listEditorDrawingBlocks(exported.id);
+                    const drawingsNote =
+                        drawings.length > 0
+                            ? `\n\n[Live freehand/whiteboard drawings detected in this active note: ${drawings
+                                  .map(
+                                      (d) =>
+                                          `blockId="${d.blockId}" (#${d.index}${d.hasInk ? "" : ", currently blank"})`,
+                                  )
+                                  .join(", ")}. Call siyuan_view_drawing({ blockId }) or siyuan_view_drawing({}) to inspect them visually.]`
+                            : "";
                     return {
-                        text: `# Active SiYuan Note: ${exported.hPath} (id: ${exported.id})\n\n${numbered}${footer}`,
-                        details: { id: exported.id, hPath: exported.hPath, totalLines: total },
+                        text: `# Active SiYuan Note: ${exported.hPath} (id: ${exported.id})\n\n${numbered}${footer}${drawingsNote}`,
+                        details: { id: exported.id, hPath: exported.hPath, totalLines: total, drawingCount: drawings.length },
                     };
                 } catch (err: any) {
                     return { text: `Error reading active SiYuan note: ${err?.message ?? String(err)}`, isError: true };
@@ -344,6 +368,72 @@ export function siyuanNoteTools(): Record<string, AgentToolDefinition> {
                     };
                 } catch (err: any) {
                     return { text: `Error loading SiYuan image: ${err?.message ?? String(err)}`, isError: true };
+                }
+            },
+        },
+
+        siyuan_view_drawing: {
+            name: "siyuan_view_drawing",
+            description:
+                "Read-only tool to capture and visually inspect live freehand / whiteboard canvas drawings (such as `siyuan-perfect-freehand` iframe blocks or `<canvas>` blocks) in the user's open SiYuan note. Pass `blockId` to inspect a specific drawing block, or omit `blockId` to capture all live drawings in the currently active open note (up to 4).",
+            parameters: Type.Object({
+                blockId: Type.Optional(
+                    Type.String({
+                        description:
+                            "Optional SiYuan block ID of a specific freehand/whiteboard drawing block (from siyuan_get_active_note or siyuan_read_note). Omit to capture all live drawings in the active open note.",
+                    }),
+                ),
+            }),
+            execute: async (_id, args) => {
+                try {
+                    const blockId = String(args.blockId ?? args.id ?? "").trim();
+                    if (blockId) {
+                        const snap = await captureBlockDrawingSnapshot(blockId, "freehand");
+                        if (snap) {
+                            return {
+                                text: `Captured live freehand drawing from block "${blockId}" (${snap.path}). It is attached in the next user message for visual inspection.`,
+                                details: {
+                                    docId: blockId,
+                                    images: [snap],
+                                },
+                            };
+                        }
+                        // Fallback: maybe blockId is the document ID of an open note containing drawings
+                        const docSnaps = await captureAllEditorDrawingSnapshots(blockId, 4);
+                        if (docSnaps.length > 0) {
+                            return {
+                                text: `Captured ${docSnaps.length} live freehand drawing(s) from open note "${blockId}" (${docSnaps.map((s) => s.path).join(", ")}). Attached in the next user message for visual inspection.`,
+                                details: {
+                                    docId: blockId,
+                                    images: docSnaps.map((s) => ({ path: s.path, dataUrl: s.dataUrl })),
+                                },
+                            };
+                        }
+                        return {
+                            text: `No non-empty live freehand/whiteboard drawing could be captured for block "${blockId}". Make sure the note containing that canvas is open in a visible SiYuan editor tab and has strokes drawn on it.`,
+                            isError: true,
+                        };
+                    }
+
+                    const activeDocId = getActiveSiyuanDocId() ?? undefined;
+                    const snaps = await captureAllEditorDrawingSnapshots(activeDocId, 4);
+                    if (snaps.length === 0) {
+                        return {
+                            text: "No non-empty live freehand/whiteboard drawings were found in the currently active open SiYuan note.",
+                            isError: true,
+                        };
+                    }
+                    return {
+                        text: `Captured ${snaps.length} live freehand drawing(s) from the active note (${snaps
+                            .map((s) => `${s.path} [blockId: ${s.blockId}]`)
+                            .join(", ")}). Attached in the next user message for visual inspection.`,
+                        details: {
+                            docId: snaps[0]!.blockId,
+                            images: snaps.map((s) => ({ path: s.path, dataUrl: s.dataUrl })),
+                        },
+                    };
+                } catch (err: any) {
+                    return { text: `Error capturing freehand drawing: ${err?.message ?? String(err)}`, isError: true };
                 }
             },
         },
@@ -540,26 +630,7 @@ export function probeDoneTool(ctx: {
 
 // ─── 5. Question Tools (ask_user_question, probe, recall, quiz, explain) ────
 
-export function createQuestionTools(ctx: {
-    chatId: string;
-    chatStore: ChatStore;
-    phase: "probe" | "teach";
-    mechanic: "quiz" | "explain";
-}): Record<string, AgentToolDefinition> {
-    const validateNodeId = (nodeIdRaw: unknown): string | null => {
-        const record = ctx.chatStore.getChat(ctx.chatId);
-        const tree = record?.tree;
-        if (!tree || tree.nodes.length === 0) {
-            return "No plan tree exists yet — call `plan_init` to author the dependency map before posing a teaching question.";
-        }
-        const nodeId = typeof nodeIdRaw === "string" ? nodeIdRaw.trim() : "";
-        const validIds = tree.nodes.map((n) => n.id);
-        if (!validIds.includes(nodeId)) {
-            return `Unknown plan nodeId "${nodeId}". Valid nodeIds from plan_init: ${validIds.map((id) => `"${id}"`).join(", ")}.`;
-        }
-        return null;
-    };
-
+function buildAskUserQuestionTool(description: string): AgentToolDefinition {
     const stripRecommendedTag = (options: unknown): unknown => {
         if (!Array.isArray(options)) return options;
         return options.map((opt) => {
@@ -575,10 +646,9 @@ export function createQuestionTools(ctx: {
         });
     };
 
-    const askTool: AgentToolDefinition = {
+    return {
         name: "ask_user_question",
-        description:
-            "STRICTLY for ungraded goal/preference/logistics questions (e.g. 'Which question should we tackle first?'). NEVER use ask_user_question to test knowledge, check understanding, or ask math/physics/concept questions — ALWAYS use `probe`/`recall` (Prober) or `quiz`/`explain` (Teacher) for those! Never append '(Recommended)' to any option label. Ends your turn.",
+        description,
         parameters: askInputSchema,
         prepareArguments: (raw) => {
             if (!raw || typeof raw !== "object") return raw;
@@ -602,6 +672,39 @@ export function createQuestionTools(ctx: {
             };
         },
     };
+}
+
+export function createAssistantQuestionTools(): Record<string, AgentToolDefinition> {
+    return {
+        ask_user_question: buildAskUserQuestionTool(
+            "Ask the user a brief clarifying question ONLY when their request is genuinely ambiguous and cannot be fulfilled sensibly without their choice. Never use this to quiz, probe, or test the user. Never append '(Recommended)' to any option label. Ends your turn.",
+        ),
+    };
+}
+
+export function createQuestionTools(ctx: {
+    chatId: string;
+    chatStore: ChatStore;
+    phase: "probe" | "teach";
+    mechanic: "quiz" | "explain";
+}): Record<string, AgentToolDefinition> {
+    const validateNodeId = (nodeIdRaw: unknown): string | null => {
+        const record = ctx.chatStore.getChat(ctx.chatId);
+        const tree = record?.tree;
+        if (!tree || tree.nodes.length === 0) {
+            return "No plan tree exists yet — call `plan_init` to author the dependency map before posing a teaching question.";
+        }
+        const nodeId = typeof nodeIdRaw === "string" ? nodeIdRaw.trim() : "";
+        const validIds = tree.nodes.map((n) => n.id);
+        if (!validIds.includes(nodeId)) {
+            return `Unknown plan nodeId "${nodeId}". Valid nodeIds from plan_init: ${validIds.map((id) => `"${id}"`).join(", ")}.`;
+        }
+        return null;
+    };
+
+    const askTool = buildAskUserQuestionTool(
+        "STRICTLY for ungraded goal/preference/logistics questions (e.g. 'Which question should we tackle first?'). NEVER use ask_user_question to test knowledge, check understanding, or ask math/physics/concept questions — ALWAYS use `probe`/`recall` (Prober) or `quiz`/`explain` (Teacher) for those! Never append '(Recommended)' to any option label. Ends your turn.",
+    );
 
     if (ctx.phase === "probe") {
         if (ctx.mechanic === "explain") {
@@ -856,4 +959,71 @@ export function createPracticeToolSet(ctx: {
         ...siyuanNoteTools(),
         ...proberGraphTools(ctx.graphDeps),
     });
+}
+
+// ─── 7. Auto Mode Switch Tool (switch_mode) ─────────────────────────────────
+
+const switchModeSchema = Type.Object({
+    mode: Type.Union([Type.Literal("assistant"), Type.Literal("teach"), Type.Literal("practice")], {
+        description:
+            "Target mode: 'assistant' (direct help without a larger goal), 'teach' (diagnostic probe + structured lesson), or 'practice' (targeted problems & hints).",
+    }),
+    reason: Type.Optional(
+        Type.String({
+            description: "Brief 1-sentence reason for switching mode based on the user's message.",
+        }),
+    ),
+});
+
+export function modeSwitchTool(ctx: {
+    chatId: string;
+    chatStore: ChatStore;
+    currentMode: ActiveChatMode;
+    onModeSwitched: (nextMode: ActiveChatMode) => void;
+}): Record<string, AgentToolDefinition> {
+    return {
+        switch_mode: {
+            name: "switch_mode",
+            description:
+                "Switch the active mode of this Auto session based on the user's intent ('assistant', 'teach', or 'practice'). Call with NO preamble text; the target mode takes over immediately on the next step of this turn.",
+            parameters: switchModeSchema,
+            execute: async (_id, args) => {
+                const schemaErrs = validateSchema(switchModeSchema, args);
+                if (schemaErrs.length > 0) return invalidInputResult("switch_mode", schemaErrs);
+
+                const nextMode = String(args.mode) as ActiveChatMode;
+                if (nextMode === ctx.currentMode) {
+                    return {
+                        text: JSON.stringify({
+                            ok: false,
+                            error: `Already in "${nextMode}" mode. Respond directly to the user now without calling switch_mode again.`,
+                        }),
+                        isError: true,
+                    };
+                }
+
+                const record = ctx.chatStore.getChat(ctx.chatId);
+                if (!record) return invalidInputResult("switch_mode", [`Chat not found: ${ctx.chatId}`]);
+
+                const activeProb = ctx.currentMode === "practice" ? activeProblemOf(record.messages) : null;
+                record.resolvedMode = nextMode;
+                ctx.chatStore.saveChat(record);
+                ctx.onModeSwitched(nextMode);
+
+                return {
+                    text: JSON.stringify({
+                        ok: true,
+                        mode: nextMode,
+                        instruction: `Mode switched to "${nextMode}". Now respond to the user's latest message directly as the ${nextMode} agent.`,
+                    }),
+                    details: {
+                        ok: true,
+                        mode: nextMode,
+                        reason: typeof args.reason === "string" ? args.reason : undefined,
+                        dismissActiveProblemId: activeProb?.toolCallId,
+                    },
+                };
+            },
+        },
+    };
 }

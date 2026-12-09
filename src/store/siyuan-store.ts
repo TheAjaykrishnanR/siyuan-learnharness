@@ -13,9 +13,10 @@
  */
 
 import { fetchSyncPost, type Plugin } from "siyuan";
-import type {
-    ChatKind,
-    ChatRecord,
+import {
+    effectiveChatMode,
+    type ChatKind,
+    type ChatRecord,
     ChatSettings,
     ChatSummary,
     CoverageEntry,
@@ -210,7 +211,10 @@ function mergeChatRecords(local: ChatRecord, remote: ChatRecord): ChatRecord {
         updatedAt,
         messages,
         ...(sideNotes ? { sideNotes } : {}),
-        kind: newer.kind ?? older.kind ?? "teach",
+        kind: newer.kind ?? older.kind ?? (messages.length > 0 ? "teach" : "auto"),
+        ...(newer.resolvedMode ?? older.resolvedMode
+            ? { resolvedMode: newer.resolvedMode ?? older.resolvedMode }
+            : {}),
         ...(tree ? { tree } : {}),
         ...(newer.settings ?? older.settings ? { settings: structuredClone(newer.settings ?? older.settings) } : {}),
         ...(newer.linkedDocId ?? older.linkedDocId ? { linkedDocId: newer.linkedDocId ?? older.linkedDocId } : {}),
@@ -425,17 +429,18 @@ export class SiYuanHarnessStores {
             listChats: (): ChatSummary[] => {
                 const summaries: ChatSummary[] = [];
                 for (const rec of this.chats.values()) {
-                    const kind: ChatKind = rec.kind ?? "teach";
+                    const kind: ChatKind = rec.kind ?? (rec.messages.length > 0 ? "teach" : "auto");
                     summaries.push({
                         id: rec.id,
                         title: rec.title,
                         createdAt: rec.createdAt,
                         updatedAt: rec.updatedAt,
                         kind,
+                        resolvedMode: rec.resolvedMode,
                         messageCount: rec.messages.length,
                         phase: phaseAt3Lh(rec.messages),
                         pendingQuestion: danglingQuestionOf(rec.messages) !== null,
-                        pendingProblem: kind === "practice" && activeProblemOf(rec.messages) !== null,
+                        pendingProblem: effectiveChatMode(rec) === "practice" && activeProblemOf(rec.messages) !== null,
                         linkedDocId: rec.linkedDocId,
                         linkedDocTitle: rec.linkedDocTitle,
                     });
@@ -630,13 +635,20 @@ export class SiYuanHarnessStores {
     ): ChatRecord {
         const now = new Date().toISOString();
         const id = `chat_${Date.now().toString(36)}_${randomHex(4)}`;
+        const kind: ChatKind = opts.kind ?? "auto";
+        const defaultTitle =
+            kind === "practice"
+                ? "New Practice Session"
+                : kind === "teach"
+                  ? "New Learning Session"
+                  : "New Chat";
         const record: ChatRecord = {
             id,
-            title: opts.title?.trim() || (opts.kind === "practice" ? "New Practice Session" : "New Learning Session"),
+            title: opts.title?.trim() || defaultTitle,
             createdAt: now,
             updatedAt: now,
             messages: [],
-            kind: opts.kind ?? "teach",
+            kind,
             settings: opts.settings,
             linkedDocId: opts.linkedDocId,
             linkedDocTitle: opts.linkedDocTitle,
