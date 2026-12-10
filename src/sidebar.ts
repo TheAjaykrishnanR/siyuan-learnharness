@@ -19,6 +19,7 @@ import {
     type LhAssistantMessage,
     type LhToolResultMessage,
     type NoteImageAttachment,
+    type PlanTree,
     type ProbeAssessment,
     type SideNoteIntent,
     type SideNoteThread,
@@ -1392,17 +1393,82 @@ export class SidebarView {
                     continue;
                 }
 
-                // Compact diagnostic assessment summary
+                // Collapsed diagnostic assessment status pill
                 if (block.name === "probe_done") {
                     const assessment = (block.arguments?.assessment ?? {}) as Partial<ProbeAssessment>;
-                    if (assessment.summary) {
-                        parts.push(`
-                            <div class="lh-inline-card">
-                                <div class="lh-inline-card__label">Diagnostic Summary</div>
-                                <div class="b3-typography">${renderMarkdown(assessment.summary)}</div>
-                            </div>
-                        `);
+                    const strands = Array.isArray(assessment.strands) ? assessment.strands : [];
+                    const summaryText = typeof assessment.summary === "string" ? assessment.summary.trim() : "";
+                    const pillLabel =
+                        strands.length > 0
+                            ? `Assessed understanding (${strands.length} strand${strands.length === 1 ? "" : "s"})`
+                            : "Assessed understanding";
+                    const bodyParts: string[] = [];
+                    if (summaryText) {
+                        bodyParts.push(`<div class="b3-typography">${renderMarkdown(summaryText)}</div>`);
                     }
+                    if (strands.length > 0) {
+                        const itemsHtml = strands
+                            .map((s) => {
+                                const name = typeof s?.strand === "string" ? s.strand.trim() : "";
+                                const detail = typeof s?.assessment === "string" ? s.assessment.trim() : "";
+                                if (!name && !detail) return "";
+                                return `<li>${name ? `<strong>${escapeHtml(name)}</strong>` : ""}${name && detail ? ": " : ""}${detail ? renderInlineMarkdown(detail) : ""}</li>`;
+                            })
+                            .filter(Boolean)
+                            .join("");
+                        if (itemsHtml) {
+                            bodyParts.push(`<ul class="lh-subtle-pill__list">${itemsHtml}</ul>`);
+                        }
+                    }
+                    parts.push(`
+                        <details class="lh-subtle-pill">
+                            <summary>${ICON.target}<span>${escapeHtml(pillLabel)}</span></summary>
+                            ${
+                                bodyParts.length > 0
+                                    ? `<div class="lh-subtle-pill__body lh-subtle-pill__body--rich">${bodyParts.join("")}</div>`
+                                    : ""
+                            }
+                        </details>
+                    `);
+                    continue;
+                }
+
+                // Collapsed lesson plan status pill
+                if (block.name === "plan_init") {
+                    if (res?.isError) continue;
+                    const tree = (res?.details as { tree?: PlanTree } | undefined)?.tree;
+                    const nodes = tree?.nodes ?? [];
+                    let isUpdate = false;
+                    outerPlanScan: for (const msg of chat.messages) {
+                        if (msg.role !== "assistant") continue;
+                        for (const b of msg.content) {
+                            if (b.type !== "toolCall" || b.name !== "plan_init") continue;
+                            if (b.id === block.id) break outerPlanScan;
+                            const prevRes = resultsByCallId.get(b.id);
+                            if (prevRes && !prevRes.isError) {
+                                isUpdate = true;
+                                break outerPlanScan;
+                            }
+                        }
+                    }
+                    const stepSuffix = nodes.length > 0 ? ` (${nodes.length} step${nodes.length === 1 ? "" : "s"})` : "";
+                    const pillLabel = `${isUpdate ? "Updated lesson plan" : "Lesson plan ready"}${stepSuffix}`;
+                    const listHtml =
+                        nodes.length > 0
+                            ? `<ol class="lh-subtle-pill__list lh-subtle-pill__list--ordered">${nodes
+                                  .map((n) => `<li>${escapeHtml(n.title || n.id)}</li>`)
+                                  .join("")}</ol>`
+                            : "";
+                    parts.push(`
+                        <details class="lh-subtle-pill">
+                            <summary>${ICON.plan}<span>${escapeHtml(pillLabel)}</span></summary>
+                            ${
+                                listHtml
+                                    ? `<div class="lh-subtle-pill__body lh-subtle-pill__body--rich">${listHtml}</div>`
+                                    : ""
+                            }
+                        </details>
+                    `);
                     continue;
                 }
 

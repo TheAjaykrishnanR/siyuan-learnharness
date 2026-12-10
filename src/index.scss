@@ -1507,6 +1507,40 @@
         overflow: auto;
         white-space: pre-wrap;
     }
+
+    &__body--rich {
+        white-space: normal;
+        max-height: 260px;
+
+        .b3-typography {
+            font-size: 11.5px;
+            line-height: 1.5;
+
+            p:first-child {
+                margin-top: 0;
+            }
+
+            p:last-child {
+                margin-bottom: 0;
+            }
+        }
+    }
+
+    &__list {
+        margin: 6px 0 0;
+        padding-left: 16px;
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+
+        &:first-child {
+            margin-top: 0;
+        }
+
+        li {
+            line-height: 1.45;
+        }
+    }
 }
 
 .lh-inline-card {

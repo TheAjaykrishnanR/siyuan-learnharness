@@ -46,6 +46,7 @@ import {
     buildPracticeSystemPrompt,
     buildProberSystemPrompt,
     buildTeacherSystemPrompt,
+    INVISIBLE_SCAFFOLDING_DOCTRINE,
     MANGLISH_TEACHING_DOCTRINE,
     MANGLISH_TOP_GUARD,
     VISUAL_EXPLANATION_DOCTRINE,
@@ -615,6 +616,7 @@ export class SessionRunner {
             const sideNoteSystemPrompt = [
                 ...(settings.teachInManglish ? [MANGLISH_TOP_GUARD] : []),
                 SIDENOTE_SYSTEM_PROMPT,
+                INVISIBLE_SCAFFOLDING_DOCTRINE,
                 VISUAL_EXPLANATION_DOCTRINE,
                 ...(settings.teachInManglish ? [MANGLISH_TEACHING_DOCTRINE] : []),
             ].join("\n\n");
@@ -1148,7 +1150,12 @@ export class SessionRunner {
                         timestamp: Date.now(),
                     };
                     freshRecord.messages.push(toolResultMsg);
-                    if (call.name === "switch_mode" && !result.isError) {
+                    if (call.name === "probe_done" && !result.isError) {
+                        this.deps.chatStore.saveChat(freshRecord);
+                        this.emit(chatId);
+                        pausedOnTerminalTool = true;
+                        break;
+                    } else if (call.name === "switch_mode" && !result.isError) {
                         const dismissProbId = (
                             result.details as { dismissActiveProblemId?: string } | undefined
                         )?.dismissActiveProblemId;

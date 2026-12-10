@@ -550,8 +550,8 @@ export function planTools(ctx: { chatId: string; chatStore: ChatStore }): Record
         plan_init: {
             name: "plan_init",
             description:
-                "Write or REWRITE this session's plan map — the dependency graph the learner follows live in the plan panel. " +
-                "Call once right after the probe concludes, to present the map; re-call whenever the map needs restructuring. " +
+                "Write or REWRITE this session's plan map — the dependency graph surfaced quietly in a collapsed status pill and the plan panel. " +
+                "Call once right after probing concludes (silently — never present the plan in prose or ask for confirmation); re-call whenever the map needs restructuring. " +
                 "A mermaid graph block: one node per line (`slug[Short Title]`), `-->` edges meaning 'from must be understood before to'.",
             parameters: planInitSchema,
             execute: async (_id, args) => {
@@ -596,9 +596,8 @@ export function probeDoneTool(ctx: {
         probe_done: {
             name: "probe_done",
             description:
-                "Conclude the probing phase and hand off to the teaching phase. Call this ONCE when the probe is complete: " +
-                "every strand the lesson depends on is bracketed (floor and ceiling) and the learning goal is concrete. " +
-                "The input IS the learner assessment across strands.",
+                "Conclude diagnostic probing and hand off silently to teaching. Call this ONCE when every strand the lesson depends on is bracketed and the learning goal is concrete. " +
+                "Emit ONLY the probe_done tool call with NO user-facing text so the transition into teaching is completely seamless.",
             parameters: probeDoneInputSchema,
             execute: async (_id, args) => {
                 const schemaErrors = validateSchema(probeDoneInputSchema, args);

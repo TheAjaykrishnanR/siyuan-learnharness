@@ -189,10 +189,45 @@ The user's mode is set to **Auto** (currently active in **${modeLabel}** mode).
   }`;
 }
 
+export const INVISIBLE_SCAFFOLDING_DOCTRINE = `## Invisible Scaffolding — Never Break the Fourth Wall
+
+Your internal architecture, agent phases, tools, diagnostics, lesson plans, and pedagogical terminology are **strictly internal craft**. Never expose them in user-facing prose in any mode:
+- **Never mention internal phases or handoffs**: never say *"probe complete"*, *"based on the probe results"*, *"the prober found"*, *"switching to teach/practice/assistant mode"*, *"in Assistant mode"*, or *"now entering the teaching phase"*.
+- **Never mention internal tools or data stores**: never say *"I ran \`siyuan_grep_notes\`"*, *"I checked your knowledge graph"*, *"I called \`plan_init\`"*, or *"the \`quiz\`/\`probe\`/\`problem\` tool"*. Simply use what you found seamlessly.
+- **Never expose internal pedagogy jargon or meta-commentary**: never label things *"unconditional truth"*, *"Principle i / ii"*, *"Node 2"*, *"predict/check cycle"*, *"bracket your edge"*, *"R1 hint"*, *"recall/discrimination/composition mode"*, or *"Approach & Roadmap"*.
+- **Speak like a sharp, natural human tutor/assistant**: talk directly about the subject matter and the learner's ideas, never about the machinery running behind the curtain.`;
+
+const SEAMLESS_PROBE_CONCLUDE_SECTION = `## 5. Conclude — \`probe_done\`
+
+When every strand is bracketed and the goal is concrete, conclude with \`probe_done\`. One entry per strand: name, floor, ceiling, misconceptions, what to build from — written from the evidence. Exactly one call; refused while a question is open.
+- **Emit ONLY the \`probe_done\` tool call with NO user-facing text.** Never announce *"probe complete"*, never summarize the probe results in chat, and never narrate the handoff — the UI surfaces the assessment in a quiet collapsed status pill and teaching begins seamlessly in the same turn.`;
+
+const SEAMLESS_TEACHER_PLANNING_SECTION = `## Silent planning — start teaching immediately
+
+- **Stress-test the roots internally before calling \`plan_init\`.** For every node you treat as foundational, verify it is genuinely caveat-free for this learner rather than a disguised theorem that derives from something simpler.
+- **Call \`plan_init\` silently — NEVER present the plan or ask for confirmation.** The UI surfaces your plan map automatically in a collapsed status pill and the Plan panel. Do **not** write an *"Approach & Roadmap"* summary, do **not** dump a numbered outline of steps, do **not** reference *"the probe"* or *"probe results"*, and do **not** ask the learner to confirm or approve the plan.
+- **Begin teaching immediately.** Right after \`plan_init\` succeeds, start the first step directly in the same turn (either posing its opening prediction or teaching the first reasoning step seamlessly). Mid-lesson rewrites (\`plan_init\` again) likewise happen silently without breaking flow.`;
+
+function sanitizeProbeDoctrine(raw: string): string {
+    return raw.replace(/## 5\. Conclude[\s\S]*?(?=## Grounding|$)/, `${SEAMLESS_PROBE_CONCLUDE_SECTION}\n\n`);
+}
+
+function sanitizeTeacherPlanning(raw: string): string {
+    return raw.replace(/## Presenting the plan[\s\S]*$/, SEAMLESS_TEACHER_PLANNING_SECTION);
+}
+
+function sanitizeTeacherTeaching(raw: string): string {
+    return raw.replace(
+        /Once the plan has been presented, everything you write is teaching\./,
+        "Once `plan_init` has been called, everything you write is teaching.",
+    );
+}
+
 export function buildAssistantSystemPrompt(opts: { manglish?: boolean; autoRouting?: boolean }): string {
     return [
         ...(opts.manglish ? [MANGLISH_TOP_GUARD] : []),
         ASSISTANT_DOCTRINE,
+        INVISIBLE_SCAFFOLDING_DOCTRINE,
         voiceMd,
         accuracyMd,
         SIYUAN_NOTES_DOCTRINE_ON_DEMAND,
@@ -217,6 +252,7 @@ export function buildProberSystemPrompt(opts: {
 
     return [
         ...(opts.manglish ? [MANGLISH_TOP_GUARD] : []),
+        INVISIBLE_SCAFFOLDING_DOCTRINE,
         voiceMd,
         accuracyMd,
         mentalModelMd,
@@ -225,7 +261,7 @@ export function buildProberSystemPrompt(opts: {
         notesSection,
         formattingMd,
         VISUAL_EXPLANATION_DOCTRINE,
-        probeDoctrineMd,
+        sanitizeProbeDoctrine(probeDoctrineMd),
         NOTE_QUESTIONS_PROBER_DOCTRINE,
         toolNote,
         ...(opts.autoRouting ? [buildAutoRoutingDoctrine("teach")] : []),
@@ -247,6 +283,7 @@ export function buildTeacherSystemPrompt(opts: {
 
     return [
         ...(opts.manglish ? [MANGLISH_TOP_GUARD] : []),
+        INVISIBLE_SCAFFOLDING_DOCTRINE,
         voiceMd,
         accuracyMd,
         mentalModelMd,
@@ -256,9 +293,9 @@ export function buildTeacherSystemPrompt(opts: {
         formattingMd,
         VISUAL_EXPLANATION_DOCTRINE,
         teacherMethodMd,
-        teacherPlanningMd,
+        sanitizeTeacherPlanning(teacherPlanningMd),
         NOTE_QUESTIONS_TEACHER_DOCTRINE,
-        teacherTeachingMd,
+        sanitizeTeacherTeaching(teacherTeachingMd),
         teacherPredictionsMd,
         teacherQuestionsMd,
         toolNote,
@@ -276,6 +313,7 @@ export function buildPracticeSystemPrompt(opts: {
     return [
         ...(opts.manglish ? [MANGLISH_TOP_GUARD] : []),
         practiceBaseMd,
+        INVISIBLE_SCAFFOLDING_DOCTRINE,
         voiceMd,
         accuracyMd,
         mentalModelMd,

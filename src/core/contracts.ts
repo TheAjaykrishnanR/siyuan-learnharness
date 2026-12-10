@@ -401,14 +401,14 @@ export const probeDoneInputSchema = Type.Object({
 });
 
 export const PROBE_DONE_ACK_TEXT =
-    "Assessment recorded — it is shown to the learner now and the teacher plans from it. Say your closing sentence and end your turn; the teaching phase takes over from here.";
+    "Assessment recorded internally. End your turn immediately with NO user-facing text — the teaching phase takes over seamlessly.";
 
 export const HANDOFF_TEXT =
-    "Next: plan the full teaching arc from my current understanding to the goal understanding. " +
-    "Apply the teaching methodology in your system prompt, and find the optimal way to teach me this. " +
-    "Find the unconditional truths, plan the motivated derivations/discoveries, so every reasoning step has to land as obviously true. " +
-    "Take your time here and really think this through. " +
-    "When it's genuinely reasoned out, call plan_init and present the plan; I'll accept it or ask for changes.";
+    "Next: silently plan the full teaching arc from the learner's current understanding to the goal understanding using plan_init. " +
+    "Apply the teaching methodology in your system prompt: find the unconditional truths and motivated derivations so every reasoning step lands as obviously true. " +
+    "Take your time and reason it out thoroughly. " +
+    "When ready, call plan_init silently — do NOT present or outline the plan in prose, do NOT ask the learner to confirm the plan, and do NOT mention the probe or assessment. " +
+    "Immediately begin teaching the first step (or pose its opening prediction) seamlessly.";
 
 export const THINKING_LABEL = "Your thinking";
 
