@@ -45,7 +45,7 @@ import {
     getActiveSiyuanDocId,
     grepNotes,
     listDocsByPath,
-    listEditorDrawingBlocks,
+    listNoteDrawingBlocks,
     listNotebooks,
     readNoteMarkdown,
     readSiyuanImageDataUrl,
@@ -264,15 +264,15 @@ export function siyuanNoteTools(): Record<string, AgentToolDefinition> {
                         endLine < total
                             ? `\n\n[Showing lines ${startLine}-${endLine} of ${total} from "${exported.hPath}". Pass offset=${endLine + 1} to read more.]`
                             : `\n\n[End of note "${exported.hPath}" (${total} lines total).]`;
-                    const drawings = listEditorDrawingBlocks(exported.id);
+                    const drawings = await listNoteDrawingBlocks(exported.id);
                     const drawingsNote =
                         drawings.length > 0
-                            ? `\n\n[Live freehand/whiteboard drawings detected in this open note: ${drawings
+                            ? `\n\n[Freehand/whiteboard drawings detected in this note: ${drawings
                                   .map(
                                       (d) =>
                                           `blockId="${d.blockId}" (#${d.index}${d.hasInk ? "" : ", currently blank"})`,
                                   )
-                                  .join(", ")}. Call siyuan_view_drawing({ blockId }) or siyuan_view_drawing({}) to inspect them visually.]`
+                                  .join(", ")}. Call siyuan_view_drawing({ blockId }) or siyuan_view_drawing({ blockId: "${exported.id}" }) to inspect them visually.]`
                             : "";
                     return {
                         text: `# SiYuan Note: ${exported.hPath} (id: ${exported.id})\n\n${numbered}${footer}${drawingsNote}`,
@@ -321,10 +321,10 @@ export function siyuanNoteTools(): Record<string, AgentToolDefinition> {
                         endLine < total
                             ? `\n\n[Showing lines ${startLine}-${endLine} of ${total} from active note "${exported.hPath}". Pass offset=${endLine + 1} to read more.]`
                             : `\n\n[End of active note "${exported.hPath}" (${total} lines total).]`;
-                    const drawings = listEditorDrawingBlocks(exported.id);
+                    const drawings = await listNoteDrawingBlocks(exported.id);
                     const drawingsNote =
                         drawings.length > 0
-                            ? `\n\n[Live freehand/whiteboard drawings detected in this active note: ${drawings
+                            ? `\n\n[Freehand/whiteboard drawings detected in this active note: ${drawings
                                   .map(
                                       (d) =>
                                           `blockId="${d.blockId}" (#${d.index}${d.hasInk ? "" : ", currently blank"})`,
@@ -375,7 +375,7 @@ export function siyuanNoteTools(): Record<string, AgentToolDefinition> {
         siyuan_view_drawing: {
             name: "siyuan_view_drawing",
             description:
-                "Read-only tool to capture and visually inspect live freehand / whiteboard canvas drawings (such as `siyuan-perfect-freehand` iframe blocks or `<canvas>` blocks) in the user's open SiYuan note. Pass `blockId` to inspect a specific drawing block, or omit `blockId` to capture all live drawings in the currently active open note (up to 4).",
+                "Read-only tool to capture and visually inspect freehand / whiteboard canvas drawings (such as `siyuan-perfect-freehand` iframe blocks or `<canvas>` blocks) in a SiYuan note (works for both open notes and closed notes with saved `custom-perfect-freehand` state). Pass `blockId` (a drawing block ID or a note's docId) to inspect specific drawings, or omit `blockId` to capture all drawings in the currently active open note (up to 4).",
             parameters: Type.Object({
                 blockId: Type.Optional(
                     Type.String({
@@ -410,7 +410,7 @@ export function siyuanNoteTools(): Record<string, AgentToolDefinition> {
                             };
                         }
                         return {
-                            text: `No non-empty live freehand/whiteboard drawing could be captured for block "${blockId}". Make sure the note containing that canvas is open in a visible SiYuan editor tab and has strokes drawn on it.`,
+                            text: `No non-empty freehand/whiteboard drawing could be captured for block "${blockId}". Make sure the canvas has strokes drawn on it (or is open in a visible SiYuan editor tab if it is a non-perfect-freehand canvas).`,
                             isError: true,
                         };
                     }
