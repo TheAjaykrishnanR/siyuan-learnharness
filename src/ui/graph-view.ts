@@ -12,7 +12,7 @@ import { showMessage } from "siyuan";
 import { extractFromChat, importSiyuanNoteToGraph } from "../agent/extraction";
 import type { GraphNode, GraphSnapshot, Position } from "../core/contracts";
 import { chainsForSelection, formatChainLine, graphSnapshot } from "../core/graph";
-import { CHARGE_STRENGTH, DEPTH_SPACING, inferenceDepths, LINK_DISTANCE } from "../core/layout";
+import { CHARGE_STRENGTH, DEPTH_SPACING, inferenceDepths, LINK_DISTANCE, SAME_RANK_MIN_X } from "../core/layout";
 import { newGraphContextMessage } from "../core/messages";
 import { findNotes, type SiyuanDocEntry } from "../siyuan/client";
 import type { SiYuanHarnessStores } from "../store/siyuan-store";
@@ -736,7 +736,7 @@ export class KnowledgeGraphView {
                     dy = (j % 2 ? 1 : -1) * 0.5;
                     d2 = 1;
                 }
-                if (d2 > 90000) continue;
+                if (d2 > 250000) continue;
                 const d = Math.sqrt(d2);
                 const rep = ((a.isImp || b.isImp ? CHARGE_STRENGTH * 0.35 : CHARGE_STRENGTH) * alpha) / d2;
                 const fx = (dx / d) * rep;
@@ -745,6 +745,20 @@ export class KnowledgeGraphView {
                 a.vy += fy;
                 b.vx -= fx;
                 b.vy -= fy;
+
+                // Keep proposition nodes on the same depth row horizontally separated
+                if (
+                    this.directionalFlow &&
+                    !a.isImp &&
+                    !b.isImp &&
+                    Math.abs(dy) < DEPTH_SPACING * 0.55 &&
+                    Math.abs(dx) < SAME_RANK_MIN_X
+                ) {
+                    const dir = dx === 0 ? (i % 2 === 0 ? 1 : -1) : Math.sign(dx);
+                    const push = ((SAME_RANK_MIN_X - Math.abs(dx)) / SAME_RANK_MIN_X) * 2.4 * alpha;
+                    a.vx -= dir * push;
+                    b.vx += dir * push;
+                }
             }
         }
 
@@ -826,7 +840,7 @@ export class KnowledgeGraphView {
                 n.vy = 0;
                 continue;
             }
-            n.vx += (cx - n.x) * 0.025 * alpha;
+            n.vx += (cx - n.x) * (this.directionalFlow ? 0.01 : 0.025) * alpha;
             n.vy += (cy - n.y) * (this.directionalFlow ? 0.006 : 0.025) * alpha;
             n.vx *= 0.62;
             n.vy *= 0.62;
@@ -869,7 +883,7 @@ export class KnowledgeGraphView {
         if (!b || w < 20 || h < 20) return;
         const spanX = Math.max(90, b.maxX - b.minX + 90);
         const spanY = Math.max(90, b.maxY - b.minY + 90);
-        this.kFit = Math.max(0.35, Math.min(2.2, Math.min((w - 56) / spanX, (h - 90) / spanY)));
+        this.kFit = Math.max(0.24, Math.min(2.2, Math.min((w - 56) / spanX, (h - 90) / spanY)));
     }
 
     private fitView(animate = false): void {
@@ -888,7 +902,7 @@ export class KnowledgeGraphView {
         const cy = (b.minY + b.maxY) / 2;
         const spanX = Math.max(90, b.maxX - b.minX + 90);
         const spanY = Math.max(90, b.maxY - b.minY + 90);
-        const targetK = Math.max(0.38, Math.min(1.9, Math.min((w - 56) / spanX, (h - 96) / spanY)));
+        const targetK = Math.max(0.24, Math.min(1.9, Math.min((w - 56) / spanX, (h - 96) / spanY)));
         this.kFit = targetK;
         this.zoom = targetK;
         this.camX = -cx * targetK;
@@ -987,6 +1001,7 @@ export class KnowledgeGraphView {
         ctx.clearRect(0, 0, w, h);
 
         const style = getComputedStyle(document.documentElement);
+        const bgColor = toHexColor(style.getPropertyValue("--b3-theme-background"), "#141824");
         const textColor = toHexColor(style.getPropertyValue("--b3-theme-on-background"), "#e2e8f0");
         const mutedColor = toHexColor(style.getPropertyValue("--b3-theme-on-surface-light"), "#94a3b8");
         const primaryColor = toHexColor(style.getPropertyValue("--b3-theme-primary"), "#3b82f6");
@@ -1133,52 +1148,116 @@ export class KnowledgeGraphView {
         }
         ctx.globalAlpha = 1;
 
-        // 5. Zoom-gated, subtle, wrapped Node Labels (never giant overlapping text)
+        // 5. Priority-ordered, collision-culled Node Labels (zero overlapping text)
         const ratio = this.kFit / Math.max(0.05, this.zoom);
-        // Full label alpha when zoomed in past fit (ratio <= 1.05), fading smoothly down when zoomed out
-        const baseLabelAlpha = Math.max(0, Math.min(1, 1 - (ratio - 1.05) / 0.75));
+        const baseLabelAlpha = Math.max(0, Math.min(1, 1 - (ratio - 1.35) / 0.9));
         const fontPx = Math.round(Math.max(9.5, Math.min(11, 10 * Math.pow(this.zoom, 0.2))) * 2) / 2;
-        ctx.font = `450 ${fontPx}px ${fontFamily}`;
+        const lineH = fontPx * 1.24;
+        const baseFont = `450 ${fontPx}px ${fontFamily}`;
+        const focusFont = `600 ${fontPx + 0.5}px ${fontFamily}`;
         ctx.textAlign = "center";
         ctx.textBaseline = "top";
 
+        const labelCandidates: SimNode[] = [];
         for (const node of this.simNodes) {
             if (node.isImp) continue;
             if (!this.isNodeMatchingSearch(node)) continue;
+            labelCandidates.push(node);
+        }
+        // Draw hovered/selected first, then spotlight neighbors, then highest-degree hubs
+        labelCandidates.sort((a, b) => {
+            const pa =
+                a.id === this.hoverId || a.id === this.selectedNodeId
+                    ? 3
+                    : focusSet?.has(a.id)
+                      ? 2
+                      : this.practiceSelection.has(a.id)
+                        ? 1
+                        : 0;
+            const pb =
+                b.id === this.hoverId || b.id === this.selectedNodeId
+                    ? 3
+                    : focusSet?.has(b.id)
+                      ? 2
+                      : this.practiceSelection.has(b.id)
+                        ? 1
+                        : 0;
+            if (pb !== pa) return pb - pa;
+            if (b.degree !== a.degree) return b.degree - a.degree;
+            return a.id.localeCompare(b.id);
+        });
 
+        const placedBoxes: Array<{ x1: number; y1: number; x2: number; y2: number }> = [];
+        const padX = 6;
+        const padY = 4;
+
+        for (const node of labelCandidates) {
             const isSelected = this.selectedNodeId === node.id;
             const isHovered = this.hoverId === node.id;
+            const isFocused = isSelected || isHovered;
             const inSpotlight = focusSet ? focusSet.has(node.id) : false;
 
-            let alpha = baseLabelAlpha * 0.76;
+            let alpha = baseLabelAlpha * 0.82;
             if (focusSet) {
-                alpha = isSelected || isHovered ? 1 : inSpotlight ? Math.max(0.85, alpha) : alpha * 0.12;
-            } else if (isSelected || isHovered) {
+                alpha = isFocused ? 1 : inSpotlight ? Math.max(0.88, alpha) : alpha * 0.12;
+            } else if (isFocused) {
                 alpha = 1;
             }
             if (alpha < 0.06) continue;
 
             const scr = this.worldToScreen(node.x, node.y);
-            // Cull off-screen labels cleanly
             if (scr.x < -80 || scr.x > w + 80 || scr.y < -30 || scr.y > h + 40) continue;
 
             const degreeBoost = Math.min(2.2, Math.sqrt(node.degree) * 0.55);
             const r = (3.6 + degreeBoost) * Math.max(0.75, Math.min(1.45, Math.sqrt(this.zoom)));
 
-            ctx.globalAlpha = alpha;
-            ctx.fillStyle = isSelected || isHovered ? textColor : mutedColor;
-            if (isSelected || isHovered) {
-                ctx.font = `600 ${fontPx + 0.5}px ${fontFamily}`;
+            ctx.font = isFocused ? focusFont : baseFont;
+            const maxW = isFocused ? 148 : 108;
+            const lines = this.wrapLabelLines(ctx, node.label, maxW);
+            let boxW = 0;
+            for (const line of lines) {
+                const lw = ctx.measureText(line).width;
+                if (lw > boxW) boxW = lw;
             }
-
-            const lines = this.wrapLabelLines(ctx, node.label, 118);
+            const boxH = lines.length * lineH;
             const startY = scr.y + r + 4;
-            for (let i = 0; i < lines.length; i++) {
-                ctx.fillText(lines[i]!, scr.x, startY + i * (fontPx * 1.24));
+            const box = {
+                x1: scr.x - boxW / 2 - padX,
+                y1: startY - padY,
+                x2: scr.x + boxW / 2 + padX,
+                y2: startY + boxH + padY,
+            };
+
+            // Skip non-focused labels that would collide with a higher-priority label
+            if (!isFocused) {
+                let collides = false;
+                for (const other of placedBoxes) {
+                    if (box.x1 < other.x2 && box.x2 > other.x1 && box.y1 < other.y2 && box.y2 > other.y1) {
+                        collides = true;
+                        break;
+                    }
+                }
+                if (collides) continue;
+            }
+            placedBoxes.push(box);
+
+            // Subtle backdrop behind focused labels so they remain razor-sharp over edges/nodes
+            if (isFocused) {
+                ctx.globalAlpha = 0.82;
+                ctx.fillStyle = bgColor;
+                const bx = scr.x - boxW / 2 - 5;
+                const by = startY - 2;
+                const bw = boxW + 10;
+                const bh = boxH + 4;
+                ctx.beginPath();
+                ctx.roundRect(bx, by, bw, bh, 4);
+                ctx.fill();
             }
 
-            if (isSelected || isHovered) {
-                ctx.font = `450 ${fontPx}px ${fontFamily}`;
+            ctx.globalAlpha = alpha;
+            ctx.fillStyle = isFocused ? textColor : mutedColor;
+            for (let i = 0; i < lines.length; i++) {
+                ctx.fillText(lines[i]!, scr.x, startY + i * lineH);
             }
         }
 

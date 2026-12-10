@@ -23,9 +23,10 @@ export interface LayoutNode {
     fy?: number | null;
 }
 
-export const LINK_DISTANCE = 55;
-export const CHARGE_STRENGTH = -260;
-export const DEPTH_SPACING = 76;
+export const LINK_DISTANCE = 82;
+export const CHARGE_STRENGTH = -460;
+export const DEPTH_SPACING = 104;
+export const SAME_RANK_MIN_X = 76;
 const IMP_ID_PREFIX = "arg_";
 const ANCHOR_RETENTION = 0.85;
 
@@ -250,7 +251,7 @@ export function incrementalLayout(
                     dy = (j % 2 === 0 ? 1 : -1) * 0.5;
                     distSq = 1;
                 }
-                if (distSq > 90000) continue; // distance cutoff for speed
+                if (distSq > 250000) continue; // distance cutoff for speed
                 const force = (CHARGE_STRENGTH * alpha) / distSq;
                 const dist = Math.sqrt(distSq);
                 const fx = (dx / dist) * force;
@@ -259,6 +260,20 @@ export function incrementalLayout(
                 a.vy += fy;
                 b.vx -= fx;
                 b.vy -= fy;
+
+                // Extra horizontal breathing room for proposition nodes sharing a similar depth row
+                if (
+                    directional &&
+                    !a.id.startsWith(IMP_ID_PREFIX) &&
+                    !b.id.startsWith(IMP_ID_PREFIX) &&
+                    Math.abs(dy) < DEPTH_SPACING * 0.55 &&
+                    Math.abs(dx) < SAME_RANK_MIN_X
+                ) {
+                    const dir = dx === 0 ? (i % 2 === 0 ? 1 : -1) : Math.sign(dx);
+                    const push = ((SAME_RANK_MIN_X - Math.abs(dx)) / SAME_RANK_MIN_X) * 2.4 * alpha;
+                    a.vx -= dir * push;
+                    b.vx += dir * push;
+                }
             }
         }
 
@@ -346,7 +361,7 @@ export function incrementalLayout(
                 n.vy = 0;
                 continue;
             }
-            n.vx += (cx - n.x) * gravity * alpha;
+            n.vx += (cx - n.x) * (directional ? gravity * 0.35 : gravity) * alpha;
             if (!directional) {
                 n.vy += (cy - n.y) * gravity * alpha;
             } else {
