@@ -3738,7 +3738,8 @@
     background: var(--lh-primary-soft) !important;
 }
 
-.lh-q-scribble-toggle--has-ink::after {
+.lh-q-scribble-toggle--has-ink::after,
+.lh-scribble-btn--has-ink::after {
     content: "";
     position: absolute;
     top: 4px;
@@ -3749,6 +3750,16 @@
     background: var(--b3-theme-primary);
 }
 
+.lh-scribble-btn {
+    position: relative;
+}
+
+.lh-composer-scribble-host {
+    position: relative;
+    z-index: 1;
+    padding: 8px 10px 0;
+}
+
 .lh-freehand-frame {
     margin-top: 6px;
     border: 1px solid var(--lh-glass-border-strong);
@@ -3757,6 +3768,10 @@
     height: 220px;
     background: #ffffff;
     transition: height 0.16s ease;
+
+    &--composer {
+        margin-top: 0;
+    }
 
     &--expanded {
         height: 360px;

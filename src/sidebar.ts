@@ -2055,19 +2055,23 @@ export class SidebarView {
             this.stores.chatStore.saveChat(chat);
         }
 
-        // If we're in an active practice problem, route the message as practice thinking/solution
-        const activeProb = activeProblemOf(chat.messages);
-        if (effectiveChatMode(chat) === "practice" && activeProb) {
-            await this.runner.submitPracticeThinking(chat.id, payload.displayMarkdown);
-            return;
-        }
-
         const userImagePaths = Array.from(
             new Set([...(payload.imagePaths ?? []), ...extractAssetImagePaths(payload.displayMarkdown)]),
         );
         const siyuanImages = userImagePaths.length > 0 ? await readSiyuanImages(userImagePaths, 12) : [];
         const allImages = [...(payload.uploadedImages ?? []), ...siyuanImages];
         const allFiles = payload.uploadedFiles ?? [];
+
+        // If we're in an active practice problem, route the message as practice thinking/solution
+        const activeProb = activeProblemOf(chat.messages);
+        if (effectiveChatMode(chat) === "practice" && activeProb) {
+            await this.runner.submitPracticeThinking(
+                chat.id,
+                payload.displayMarkdown,
+                allImages.length > 0 ? allImages : undefined,
+            );
+            return;
+        }
 
         await this.runner.sendUserMessage(
             chat.id,

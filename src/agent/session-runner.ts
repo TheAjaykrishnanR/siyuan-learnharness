@@ -829,17 +829,34 @@ export class SessionRunner {
     }
 
     /** Submit a thinking trace or solution attempt during a Practice session. */
-    public async submitPracticeThinking(chatId: string, text: string): Promise<void> {
+    public async submitPracticeThinking(
+        chatId: string,
+        text: string,
+        images?: NoteImageAttachment[],
+    ): Promise<void> {
         const trimmed = text.trim();
-        if (!trimmed) return;
+        const hasImages = Boolean(images && images.length > 0);
+        if (!trimmed && !hasImages) return;
         const record = this.deps.chatStore.getChat(chatId);
         if (!record) return;
 
         const active = activeProblemOf(record.messages);
         if (active) {
-            record.messages.push(newThinkingMessage(active.toolCallId, trimmed));
+            if (trimmed) {
+                record.messages.push(newThinkingMessage(active.toolCallId, trimmed));
+            }
+            if (hasImages) {
+                record.messages.push(
+                    newUserMessage(
+                        trimmed
+                            ? "Attached visual thinking / scribble for my attempt above."
+                            : "Attached visual thinking / scribble for my attempt.",
+                        images,
+                    ),
+                );
+            }
         } else {
-            record.messages.push(newUserMessage(trimmed));
+            record.messages.push(newUserMessage(trimmed, images));
         }
         this.deps.chatStore.saveChat(record);
         this.emit(chatId);

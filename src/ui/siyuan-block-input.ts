@@ -14,9 +14,12 @@ import {
     Dumbbell,
     FileText,
     ListChecks,
+    Maximize2,
     MessageSquareText,
     Mic,
+    Minimize2,
     Paperclip,
+    PenTool,
     Send,
     Settings,
     Sparkles,
@@ -30,6 +33,7 @@ import type {
     NoteImageAttachment,
     UploadedFileAttachment,
 } from "../core/contracts";
+import { captureIframeDrawingSnapshot } from "../siyuan/client";
 import { localStt } from "./local-stt";
 import { escapeHtml } from "./markdown";
 
@@ -97,6 +101,9 @@ const STOP_SQUARE_SVG = createElement(Square, {
 }).outerHTML;
 
 const ATTACH_FILE_SVG = createElement(Paperclip, svgOpts(15)).outerHTML;
+const SCRIBBLE_ICON_SVG = createElement(PenTool, svgOpts(15)).outerHTML;
+const EXPAND_ICON_SVG = createElement(Maximize2, svgOpts(14)).outerHTML;
+const COLLAPSE_ICON_SVG = createElement(Minimize2, svgOpts(14)).outerHTML;
 const FILE_CHIP_SVG = createElement(FileText, svgOpts(13)).outerHTML;
 const AUTO_ICON_SVG = createElement(Sparkles, svgOpts(13)).outerHTML;
 const ASSISTANT_ICON_SVG = createElement(Zap, svgOpts(13)).outerHTML;
@@ -121,6 +128,15 @@ export class SiYuanBlockInput {
     private cardEl!: HTMLElement;
     private protyleHostEl!: HTMLElement;
     private attachmentsEl!: HTMLElement;
+    private scribbleHostEl!: HTMLElement;
+    private scribbleBtnEl!: HTMLButtonElement;
+    private scribbleExpandBtnEl!: HTMLButtonElement;
+    private scribbleIframe: HTMLIFrameElement | null = null;
+    private scribbleOpen = false;
+    private scribbleExpanded = false;
+    private scribbleState = "";
+    private scribbleSnapshot: NoteImageAttachment | null = null;
+    private submitting = false;
     private fileInputEl!: HTMLInputElement;
     private pendingImages: NoteImageAttachment[] = [];
     private pendingFiles: UploadedFileAttachment[] = [];
@@ -142,6 +158,7 @@ export class SiYuanBlockInput {
     private actionBtnEl!: HTMLButtonElement;
     private boundDocClick: ((e: MouseEvent) => void) | null = null;
     private boundDocKeydown: ((e: KeyboardEvent) => void) | null = null;
+    private boundScribbleMessage: ((e: MessageEvent) => void) | null = null;
     private mutationObserver: MutationObserver | null = null;
 
     constructor(container: HTMLElement, opts: SiYuanBlockInputOptions) {
@@ -161,6 +178,11 @@ export class SiYuanBlockInput {
             document.removeEventListener("keydown", this.boundDocKeydown);
             this.boundDocKeydown = null;
         }
+        if (this.boundScribbleMessage) {
+            window.removeEventListener("message", this.boundScribbleMessage);
+            this.boundScribbleMessage = null;
+        }
+        this.scribbleIframe = null;
         try {
             this.protyleInstance?.destroy();
         } catch {
@@ -200,6 +222,7 @@ export class SiYuanBlockInput {
         this.cardEl.innerHTML = `
             <input type="file" class="lh-image-file-input fn__none" multiple />
             <div class="lh-composer-attachments fn__none"></div>
+            <div class="lh-composer-scribble-host fn__none"></div>
             <div class="lh-composer-card__editor" data-placeholder="${escapeHtml(
                 this.opts.placeholder ?? "Write a note or question... (/ for blocks, (( to reference notes)",
             )}"></div>
@@ -211,6 +234,12 @@ export class SiYuanBlockInput {
                 <div class="lh-composer-card__left">
                     <button class="lh-composer-icon-btn" type="button" data-composer-action="attach-file" title="Attach files or images (or paste / drag & drop)">
                         ${ATTACH_FILE_SVG}
+                    </button>
+                    <button class="lh-composer-icon-btn lh-scribble-btn" type="button" data-composer-action="toggle-scribble" title="Attach freehand scribble">
+                        ${SCRIBBLE_ICON_SVG}
+                    </button>
+                    <button class="lh-composer-icon-btn lh-scribble-expand-btn fn__none" type="button" data-composer-action="toggle-scribble-expand" title="Expand canvas">
+                        ${EXPAND_ICON_SVG}
                     </button>
                     <button class="lh-composer-icon-btn lh-mic-btn" type="button" data-composer-action="toggle-mic" title="Voice input (local)">
                         ${MIC_ICON_SVG}
@@ -250,6 +279,9 @@ export class SiYuanBlockInput {
         this.container.appendChild(this.cardEl);
         this.protyleHostEl = this.cardEl.querySelector(".lh-composer-card__editor") as HTMLElement;
         this.attachmentsEl = this.cardEl.querySelector(".lh-composer-attachments") as HTMLElement;
+        this.scribbleHostEl = this.cardEl.querySelector(".lh-composer-scribble-host") as HTMLElement;
+        this.scribbleBtnEl = this.cardEl.querySelector(".lh-scribble-btn") as HTMLButtonElement;
+        this.scribbleExpandBtnEl = this.cardEl.querySelector(".lh-scribble-expand-btn") as HTMLButtonElement;
         this.fileInputEl = this.cardEl.querySelector(".lh-image-file-input") as HTMLInputElement;
         this.micBtnEl = this.cardEl.querySelector(".lh-mic-btn") as HTMLButtonElement;
         this.voiceBarEl = this.cardEl.querySelector(".lh-voice-bar") as HTMLElement;
@@ -532,8 +564,81 @@ export class SiYuanBlockInput {
         }
         this.pendingImages = [];
         this.pendingFiles = [];
+        this.resetScribble();
         this.renderPendingAttachments();
         this.syncEmptyState();
+    }
+
+    private hasScribbleInk(): boolean {
+        return Boolean(this.scribbleSnapshot) || (this.scribbleState.length > 4 && this.scribbleState !== "[]");
+    }
+
+    private syncScribbleControls(): void {
+        if (this.scribbleBtnEl) {
+            this.scribbleBtnEl.classList.toggle("lh-composer-icon-btn--active", this.scribbleOpen);
+            this.scribbleBtnEl.classList.toggle("lh-scribble-btn--has-ink", this.hasScribbleInk());
+            this.scribbleBtnEl.title = this.scribbleOpen ? "Hide freehand scribble pad" : "Attach freehand scribble";
+        }
+        if (this.scribbleExpandBtnEl) {
+            this.scribbleExpandBtnEl.classList.toggle("fn__none", !this.scribbleOpen);
+            this.scribbleExpandBtnEl.innerHTML = this.scribbleExpanded ? COLLAPSE_ICON_SVG : EXPAND_ICON_SVG;
+            this.scribbleExpandBtnEl.title = this.scribbleExpanded ? "Compact canvas" : "Expand canvas";
+        }
+    }
+
+    private resetScribble(): void {
+        this.scribbleOpen = false;
+        this.scribbleExpanded = false;
+        this.scribbleState = "";
+        this.scribbleSnapshot = null;
+        this.scribbleIframe = null;
+        if (this.scribbleHostEl) {
+            this.scribbleHostEl.classList.add("fn__none");
+            this.scribbleHostEl.innerHTML = "";
+        }
+        this.syncScribbleControls();
+    }
+
+    private async toggleScribble(): Promise<void> {
+        if (this.scribbleOpen) {
+            if (this.scribbleIframe && this.hasScribbleInk()) {
+                const snap = await captureIframeDrawingSnapshot(
+                    this.scribbleIframe,
+                    `scribble-${Date.now().toString(36)}.png`,
+                );
+                this.scribbleSnapshot = snap ?? this.scribbleSnapshot;
+            } else if (!this.hasScribbleInk()) {
+                this.scribbleSnapshot = null;
+            }
+            this.scribbleOpen = false;
+            this.scribbleIframe = null;
+            this.scribbleHostEl.classList.add("fn__none");
+            this.scribbleHostEl.innerHTML = "";
+            this.syncScribbleControls();
+            this.syncEmptyState();
+            return;
+        }
+
+        this.scribbleOpen = true;
+        this.scribbleHostEl.classList.remove("fn__none");
+        this.scribbleHostEl.innerHTML = `
+            <div class="lh-freehand-frame lh-freehand-frame--composer ${
+                this.scribbleExpanded ? "lh-freehand-frame--expanded" : ""
+            }">
+                <iframe class="lh-freehand-iframe" src="/plugins/siyuan-learnharness/freehand/app.html" title="Freehand Scribble Pad"></iframe>
+            </div>
+        `;
+        this.scribbleIframe = this.scribbleHostEl.querySelector(".lh-freehand-iframe") as HTMLIFrameElement | null;
+        this.syncScribbleControls();
+        this.syncEmptyState();
+    }
+
+    private toggleScribbleExpand(): void {
+        if (!this.scribbleOpen) return;
+        this.scribbleExpanded = !this.scribbleExpanded;
+        const frame = this.scribbleHostEl.querySelector(".lh-freehand-frame");
+        frame?.classList.toggle("lh-freehand-frame--expanded", this.scribbleExpanded);
+        this.syncScribbleControls();
     }
 
     /** Replace composer contents and attachments with a restored draft (used by Undo). */
@@ -617,29 +722,60 @@ export class SiYuanBlockInput {
         }
     }
 
-    public submit(): void {
-        if (this.busy) return;
+    public async submit(): Promise<void> {
+        if (this.busy || this.submitting) return;
         const { markdown, referencedBlockIds, imagePaths } = this.extractContent();
         const uploadedImages = [...this.pendingImages];
         const uploadedFiles = [...this.pendingFiles];
+        const hasScribble = this.hasScribbleInk();
         if (
             !markdown &&
             referencedBlockIds.length === 0 &&
             imagePaths.length === 0 &&
             uploadedImages.length === 0 &&
-            uploadedFiles.length === 0
+            uploadedFiles.length === 0 &&
+            !hasScribble
         ) {
             return;
         }
 
-        this.clear();
-        this.opts.onSubmit({
-            displayMarkdown: markdown,
-            referencedBlockIds,
-            imagePaths,
-            uploadedImages,
-            uploadedFiles,
-        });
+        this.submitting = true;
+        try {
+            if (this.scribbleOpen && this.scribbleIframe && hasScribble) {
+                const snap = await captureIframeDrawingSnapshot(
+                    this.scribbleIframe,
+                    `scribble-${Date.now().toString(36)}.png`,
+                );
+                if (snap) {
+                    uploadedImages.push(snap);
+                } else if (this.scribbleSnapshot) {
+                    uploadedImages.push(this.scribbleSnapshot);
+                }
+            } else if (this.scribbleSnapshot) {
+                uploadedImages.push(this.scribbleSnapshot);
+            }
+
+            if (
+                !markdown &&
+                referencedBlockIds.length === 0 &&
+                imagePaths.length === 0 &&
+                uploadedImages.length === 0 &&
+                uploadedFiles.length === 0
+            ) {
+                return;
+            }
+
+            this.clear();
+            this.opts.onSubmit({
+                displayMarkdown: markdown,
+                referencedBlockIds,
+                imagePaths,
+                uploadedImages,
+                uploadedFiles,
+            });
+        } finally {
+            this.submitting = false;
+        }
     }
 
     private formatBytes(bytes: number): string {
@@ -905,7 +1041,8 @@ export class SiYuanBlockInput {
             ),
         );
         const hasText = this.getPlainText().length > 0;
-        const hasPendingAttachments = this.pendingImages.length > 0 || this.pendingFiles.length > 0;
+        const hasPendingAttachments =
+            this.pendingImages.length > 0 || this.pendingFiles.length > 0 || this.hasScribbleInk();
         const isEmpty = !hasText && !hasBlockRef && !hasImage && !hasNonParagraphBlock && !hasPendingAttachments;
         this.lastIsEmpty = isEmpty;
 
@@ -1209,6 +1346,12 @@ export class SiYuanBlockInput {
             if (act === "attach-file") {
                 this.closeAllMenus();
                 this.fileInputEl?.click();
+            } else if (act === "toggle-scribble") {
+                this.closeAllMenus();
+                void this.toggleScribble();
+            } else if (act === "toggle-scribble-expand") {
+                this.closeAllMenus();
+                this.toggleScribbleExpand();
             } else if (act === "toggle-mic") {
                 this.closeAllMenus();
                 void this.handleMicClick();
@@ -1236,9 +1379,33 @@ export class SiYuanBlockInput {
             if (this.busy || (this.stoppable && this.lastIsEmpty)) {
                 this.opts.onStop();
             } else {
-                this.submit();
+                void this.submit();
             }
         });
+
+        // Freehand scribble pad iframe message bridge (scoped strictly to this composer's iframe)
+        this.boundScribbleMessage = (event: MessageEvent) => {
+            const iframe = this.scribbleIframe;
+            if (!iframe || !iframe.contentWindow || event.source !== iframe.contentWindow) return;
+            if (!event.data || typeof event.data !== "object") return;
+
+            if (event.data.type === "perfect-freehand-ready") {
+                if (this.scribbleState) {
+                    iframe.contentWindow.postMessage(
+                        { type: "perfect-freehand-init", state: this.scribbleState },
+                        "*",
+                    );
+                }
+            } else if (event.data.type === "perfect-freehand-save" && typeof event.data.state === "string") {
+                this.scribbleState = event.data.state;
+                if (this.scribbleState.length <= 4 || this.scribbleState === "[]") {
+                    this.scribbleSnapshot = null;
+                }
+                this.syncScribbleControls();
+                this.syncEmptyState();
+            }
+        };
+        window.addEventListener("message", this.boundScribbleMessage);
 
         this.protyleHostEl.addEventListener("focusin", () => {
             this.syncBackgroundGridFromWorkspace();
