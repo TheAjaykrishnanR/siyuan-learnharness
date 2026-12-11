@@ -548,14 +548,182 @@ export async function streamModelStep(opts: {
     }
 }
 
+const proxyPreferredOrigins = new Set<string>();
+
+function getUrlOrigin(url: string): string | null {
+    try {
+        return new URL(url).origin;
+    } catch {
+        return null;
+    }
+}
+
+function isAbortError(err: unknown, signal?: AbortSignal): boolean {
+    if (signal?.aborted) return true;
+    return err instanceof DOMException && err.name === "AbortError";
+}
+
+/**
+ * Proxy an outbound POST request through SiYuan's kernel (`/api/network/forwardProxy`).
+ * Required on Android / iOS WebView (and browser-hosted SiYuan) where strict CORS blocks
+ * direct `fetch()` calls to LLM providers, even though SiYuan's own backend connection test works.
+ */
+async function fetchViaSiyuanProxy(
+    endpoint: string,
+    headers: Record<string, string>,
+    body: Record<string, unknown>,
+    config: ResolvedModelConfig,
+    signal?: AbortSignal,
+): Promise<Response> {
+    const contentType = headers["Content-Type"] || headers["content-type"] || "application/json";
+    const proxyHeaders = Object.entries(headers)
+        .filter(([k]) => k.toLowerCase() !== "content-type")
+        .map(([k, v]) => ({ [k]: v }));
+
+    const timeoutMs = config.requestTimeout
+        ? Math.max(120_000, config.requestTimeout < 1000 ? config.requestTimeout * 1000 : config.requestTimeout)
+        : 180_000;
+
+    const proxyRes = await fetch("/api/network/forwardProxy", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+            url: endpoint,
+            method: "POST",
+            timeout: timeoutMs,
+            contentType,
+            headers: proxyHeaders,
+            payloadEncoding: "json",
+            payload: body,
+            responseEncoding: "text",
+        }),
+        signal,
+    });
+
+    if (!proxyRes.ok) {
+        const errText = await proxyRes.text().catch(() => "");
+        throw new Error(`SiYuan forwardProxy HTTP error (${proxyRes.status}): ${errText.slice(0, 300)}`);
+    }
+
+    const proxyJson = (await proxyRes.json()) as {
+        code?: number;
+        msg?: string;
+        data?: {
+            status?: number;
+            body?: string;
+            contentType?: string;
+            headers?: Record<string, string[] | string>;
+        };
+    };
+
+    if (proxyJson.code !== 0 || !proxyJson.data) {
+        throw new Error(`SiYuan forwardProxy error: ${proxyJson.msg || `code ${proxyJson.code ?? "unknown"}`}`);
+    }
+
+    const status = typeof proxyJson.data.status === "number" ? proxyJson.data.status : 0;
+    const bodyText = typeof proxyJson.data.body === "string" ? proxyJson.data.body : "";
+    if (status < 200 || status > 599) {
+        throw new Error(
+            `LLM API Error (proxy status ${status}): ${bodyText.slice(0, 400) || proxyJson.msg || "No response from provider"}`,
+        );
+    }
+
+    const rawCt =
+        proxyJson.data.contentType ||
+        proxyJson.data.headers?.["Content-Type"] ||
+        proxyJson.data.headers?.["content-type"];
+    const resolvedCt = Array.isArray(rawCt) ? rawCt[0] : rawCt;
+
+    return new Response(bodyText, {
+        status,
+        headers: {
+            "Content-Type": resolvedCt || "text/event-stream",
+        },
+    });
+}
+
+/**
+ * Perform an LLM API POST request, using direct `fetch()` for real-time SSE streaming when allowed,
+ * and transparently falling back to SiYuan's `/api/network/forwardProxy` when CORS/WebView blocks
+ * direct cross-origin requests (e.g. Android/iOS mobile).
+ */
+async function fetchLlmResponse(
+    endpoint: string,
+    headers: Record<string, string>,
+    body: Record<string, unknown>,
+    config: ResolvedModelConfig,
+    signal?: AbortSignal,
+): Promise<Response> {
+    const origin = getUrlOrigin(endpoint);
+    if (origin && proxyPreferredOrigins.has(origin)) {
+        return fetchViaSiyuanProxy(endpoint, headers, body, config, signal);
+    }
+
+    try {
+        return await fetch(endpoint, {
+            method: "POST",
+            headers,
+            body: JSON.stringify(body),
+            signal,
+        });
+    } catch (directErr) {
+        if (isAbortError(directErr, signal)) {
+            throw directErr;
+        }
+        // Only fall back on network/CORS errors (TypeError: Failed to fetch / Load failed / NetworkError)
+        if (!(directErr instanceof TypeError)) {
+            throw directErr;
+        }
+        try {
+            const proxied = await fetchViaSiyuanProxy(endpoint, headers, body, config, signal);
+            if (origin) {
+                proxyPreferredOrigins.add(origin);
+            }
+            return proxied;
+        } catch (proxyErr) {
+            if (isAbortError(proxyErr, signal)) {
+                throw proxyErr;
+            }
+            const directMsg = directErr instanceof Error ? directErr.message : String(directErr);
+            const proxyMsg = proxyErr instanceof Error ? proxyErr.message : String(proxyErr);
+            throw new Error(`Request failed (${directMsg}); SiYuan proxy fallback also failed (${proxyMsg})`);
+        }
+    }
+}
+
 async function readSseStream(
     response: Response,
     signal: AbortSignal | undefined,
     onEvent: (eventType: string, dataStr: string) => void,
 ): Promise<void> {
+    let currentEvent = "";
+    const processLine = (rawLine: string) => {
+        const line = rawLine.trim();
+        if (!line) {
+            currentEvent = "";
+            return;
+        }
+        if (line.startsWith("event:")) {
+            currentEvent = line.slice(6).trim();
+            return;
+        }
+        if (!line.startsWith("data:")) return;
+        const dataStr = line.slice(5).trim();
+        if (!dataStr || dataStr === "[DONE]") return;
+        onEvent(currentEvent, dataStr);
+    };
+
     const reader = response.body?.getReader();
     if (!reader) {
-        throw new Error("Response body is not readable.");
+        // Fallback for environments where synthetic Response.body is unavailable
+        const fullText = await response.text();
+        if (signal?.aborted) {
+            throw new DOMException("Aborted", "AbortError");
+        }
+        for (const rawLine of fullText.split(/\r?\n/)) {
+            processLine(rawLine);
+        }
+        return;
     }
 
     const onAbort = () => {
@@ -565,7 +733,6 @@ async function readSseStream(
 
     const decoder = new TextDecoder("utf-8");
     let buffer = "";
-    let currentEvent = "";
 
     try {
         while (true) {
@@ -583,19 +750,13 @@ async function readSseStream(
             buffer = lines.pop() ?? "";
 
             for (const rawLine of lines) {
-                const line = rawLine.trim();
-                if (!line) {
-                    currentEvent = "";
-                    continue;
-                }
-                if (line.startsWith("event:")) {
-                    currentEvent = line.slice(6).trim();
-                    continue;
-                }
-                if (!line.startsWith("data:")) continue;
-                const dataStr = line.slice(5).trim();
-                if (!dataStr || dataStr === "[DONE]") continue;
-                onEvent(currentEvent, dataStr);
+                processLine(rawLine);
+            }
+        }
+        buffer += decoder.decode();
+        if (buffer.trim()) {
+            for (const rawLine of buffer.split(/\r?\n/)) {
+                processLine(rawLine);
             }
         }
     } finally {
@@ -730,19 +891,20 @@ function buildAssistantSnapshot(
     let finalTools = toolCalls;
     let finalStopReason = stopReason;
 
-    if (!finalTools.some((tc) => Boolean(tc.name))) {
-        if (stopReason !== undefined && finalText.includes(TEXT_TOOL_CALL_PREFIX)) {
-            // On final snapshot, recover any plain-text `[Assistant called tool ...]` blocks
-            const { cleanedText, recovered } = recoverTextToolCalls(finalText);
-            if (recovered.length > 0) {
-                finalText = cleanedText;
+    if (stopReason !== undefined && finalText.includes(TEXT_TOOL_CALL_PREFIX)) {
+        // On final snapshot, always strip plain-text `[Assistant called tool ...]` blocks;
+        // if no structured tool calls were emitted, recover them as executable tool calls.
+        const { cleanedText, recovered } = recoverTextToolCalls(finalText);
+        if (recovered.length > 0) {
+            finalText = cleanedText;
+            if (!finalTools.some((tc) => Boolean(tc.name))) {
                 finalTools = recovered;
                 finalStopReason = "toolUse";
             }
-        } else if (stopReason === undefined && finalText.includes("[")) {
-            // While streaming, suppress complete or partial `[Assistant called tool ...` blocks
-            finalText = stripStreamingTextToolCalls(finalText);
         }
+    } else if (stopReason === undefined && finalText.includes("[")) {
+        // While streaming, always suppress complete or partial `[Assistant called tool ...` blocks
+        finalText = stripStreamingTextToolCalls(finalText);
     }
 
     const content: AssistantContentBlock[] = [];
@@ -825,12 +987,7 @@ async function streamOpenAIChatCompletions(opts: {
         headers.Authorization = `Bearer ${config.apiKey}`;
     }
 
-    const response = await fetch(endpoint, {
-        method: "POST",
-        headers,
-        body: JSON.stringify(body),
-        signal: callbacks?.signal,
-    });
+    const response = await fetchLlmResponse(endpoint, headers, body, config, callbacks?.signal);
 
     if (!response.ok) {
         const errText = await response.text().catch(() => "");
@@ -1010,12 +1167,7 @@ async function streamOpenAIResponses(opts: {
         headers.Authorization = `Bearer ${config.apiKey}`;
     }
 
-    const response = await fetch(endpoint, {
-        method: "POST",
-        headers,
-        body: JSON.stringify(body),
-        signal: callbacks?.signal,
-    });
+    const response = await fetchLlmResponse(endpoint, headers, body, config, callbacks?.signal);
 
     if (!response.ok) {
         const errText = await response.text().catch(() => "");
@@ -1278,12 +1430,7 @@ async function streamAnthropicMessages(opts: {
         headers["x-api-key"] = config.apiKey;
     }
 
-    const response = await fetch(endpoint, {
-        method: "POST",
-        headers,
-        body: JSON.stringify(body),
-        signal: callbacks?.signal,
-    });
+    const response = await fetchLlmResponse(endpoint, headers, body, config, callbacks?.signal);
 
     if (!response.ok) {
         const errText = await response.text().catch(() => "");
@@ -1486,12 +1633,7 @@ async function streamGeminiInteractions(opts: {
         headers["x-goog-api-key"] = config.apiKey;
     }
 
-    const response = await fetch(endpoint, {
-        method: "POST",
-        headers,
-        body: JSON.stringify(body),
-        signal: callbacks?.signal,
-    });
+    const response = await fetchLlmResponse(endpoint, headers, body, config, callbacks?.signal);
 
     if (!response.ok) {
         const errText = await response.text().catch(() => "");

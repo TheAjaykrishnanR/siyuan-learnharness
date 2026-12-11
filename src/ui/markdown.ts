@@ -346,11 +346,15 @@ export function splitMarkdownVisualSegments(md: string): Array<{ kind: "prose" |
 export function renderMarkdown(md: string): string {
     if (!md || !md.trim()) return "";
 
+    // Strip any leaked plain-text `[Assistant called tool ...]` lines (including in older saved chats)
+    const sanitizedMd = md.replace(/\[Assistant called tool\s+[A-Za-z0-9_.-]+\s+with arguments\s*\{[\s\S]*?\}\s*\]/g, "").trim();
+    if (!sanitizedMd) return "";
+
     // Extract collapsible :::solution ... ::: drawers first so nested math/visuals render cleanly
     // and remain collapsed (spoiler-free) both during streaming and after completion.
     const solutionStash: string[] = [];
     const chevronSvg = `<svg class="lh-solution-drawer__chev" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>`;
-    let solutionProtected = md.replace(
+    let solutionProtected = sanitizedMd.replace(
         /^[ \t]*:::solution(?:[ \t]+([^\r\n]+))?[ \t]*\r?\n([\s\S]*?)^[ \t]*:::[ \t]*$/gim,
         (_m, customTitle: string | undefined, inner: string) => {
             const title = (customTitle || "").trim() || "Show step-by-step solution";
