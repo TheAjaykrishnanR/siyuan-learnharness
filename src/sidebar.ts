@@ -1380,11 +1380,13 @@ export class SidebarView {
                 if (block.name === "switch_mode" && res && !res.isError) {
                     const targetMode = String(block.arguments?.mode ?? "");
                     const modeTitle =
-                        targetMode === "teach"
-                            ? "Teach mode"
-                            : targetMode === "practice"
-                              ? "Practice mode"
-                              : "Assistant mode";
+                        targetMode === "problem"
+                            ? "Problem mode"
+                            : targetMode === "teach"
+                              ? "Teach mode"
+                              : targetMode === "practice"
+                                ? "Practice mode"
+                                : "Assistant mode";
                     parts.push(`
                         <div class="lh-mode-switch-pill">
                             ${ICON.orb}<span>Switched to ${escapeHtml(modeTitle)}</span>

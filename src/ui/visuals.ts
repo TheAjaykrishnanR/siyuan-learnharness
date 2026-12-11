@@ -17,6 +17,7 @@ import JXG from "jsxgraph";
 import { showMessage } from "siyuan";
 import { insertMarkdownAtCursor } from "../siyuan/client";
 import { escapeHtml, renderMarkdown, splitMarkdownVisualSegments } from "./markdown";
+import { mountSolveGraph, parseSolveGraphSpec, solveGraphToMermaid } from "./solve-graph";
 import { extractVisualTitle, mountSandboxedVisual } from "./visual-iframe";
 
 // ─── Safe Recursive-Descent Math Expression Evaluator ───────────────────────
@@ -1507,6 +1508,62 @@ export function hydrateVisuals(root: ParentNode): void {
                     host.className = "lh-mermaid__body lh-mermaid__body--expanded";
                     modalBody.appendChild(host);
                     void renderMermaidInto(host, raw);
+                });
+            });
+            return;
+        }
+
+        if (kind === "solvegraph") {
+            const spec = parseSolveGraphSpec(raw);
+            if (!spec) {
+                mount.innerHTML = `
+                    <div class="lh-visual-card">
+                        <div class="lh-visual-card__head">
+                            <span class="lh-visual-card__title">Solution Flow</span>
+                        </div>
+                        <div class="lh-visual-error">
+                            <div class="lh-visual-error__msg">Could not parse solution flow graph.</div>
+                            <pre class="lh-visual-error__raw"><code>${escapeHtml(raw)}</code></pre>
+                        </div>
+                    </div>
+                `;
+                return;
+            }
+
+            mount.innerHTML = `
+                <div class="lh-visual-card lh-visual-card--solvegraph">
+                    <div class="lh-visual-card__head">
+                        <span class="lh-visual-card__title">${escapeHtml(spec.title)}</span>
+                        <div class="lh-visual-card__actions">
+                            <button type="button" class="lh-visual-btn" data-vact="insert-note" title="Insert flow graph into active SiYuan note as Mermaid">＋ Note</button>
+                            <button type="button" class="lh-visual-btn" data-vact="expand" title="Expand fullscreen">⤢</button>
+                        </div>
+                    </div>
+                    <div class="lh-visual-card__body lh-visual-card__body--solvegraph"></div>
+                </div>
+            `;
+
+            const body = mount.querySelector<HTMLElement>(".lh-visual-card__body")!;
+            const handle = mountSolveGraph(body, spec, { expanded: false });
+            activeHandles.set(mount, handle);
+
+            mount.querySelector<HTMLButtonElement>("[data-vact='insert-note']")?.addEventListener("click", () => {
+                const mermaidCode = solveGraphToMermaid(spec);
+                const res = insertMarkdownAtCursor("```mermaid\n" + mermaidCode + "\n```");
+                if (res.ok) {
+                    showMessage("Inserted solution flow graph into active SiYuan note.", 2400, "info");
+                } else {
+                    showMessage(res.reason || "Could not insert flow graph into note.", 3000, "error");
+                }
+            });
+
+            mount.querySelector<HTMLButtonElement>("[data-vact='expand']")?.addEventListener("click", () => {
+                openVisualModal(spec.title, (modalBody) => {
+                    const host = document.createElement("div");
+                    host.className = "lh-visual-card__body lh-visual-card__body--solvegraph";
+                    modalBody.appendChild(host);
+                    const modalHandle = mountSolveGraph(host, spec, { expanded: true });
+                    return () => modalHandle.dispose();
                 });
             });
         }

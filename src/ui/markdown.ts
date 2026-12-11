@@ -241,31 +241,41 @@ function encodeUtf8Base64(raw: string): string {
 function extractVisualPlaceholders(input: string): { text: string; restore: (html: string) => string } {
     const stash: string[] = [];
 
-    // 1. Completed ```visual ... ```, ```mathboard ... ```, or ```mermaid ... ``` fenced blocks
+    // 1. Completed ```visual ... ```, ```mathboard ... ```, ```mermaid ... ```, or ```solvegraph ... ``` fenced blocks
     let work = input.replace(
-        /^[ \t]*```(visual|mathboard|mermaid)[ \t]*\r?\n([\s\S]*?)^[ \t]*```[ \t]*$/gim,
+        /^[ \t]*```(visual|mathboard|mermaid|solvegraph)[ \t]*\r?\n([\s\S]*?)^[ \t]*```[ \t]*$/gim,
         (_m, rawKind: string, body: string) => {
             const kind = rawKind.toLowerCase();
             const trimmed = body.trim();
             if (!trimmed) return "";
             const idx = stash.length;
             const encoded = encodeUtf8Base64(trimmed);
+            const label =
+                kind === "mermaid"
+                    ? "diagram"
+                    : kind === "solvegraph"
+                      ? "solution flow graph"
+                      : "interactive visual";
             stash.push(
                 `<div class="lh-visual-mount" data-visual-kind="${escapeHtml(kind)}" data-visual-spec="${escapeHtml(
                     encoded,
-                )}"><div class="lh-visual-pending">Rendering ${kind === "mermaid" ? "diagram" : "interactive visual"}…</div></div>`,
+                )}"><div class="lh-visual-pending">Rendering ${label}…</div></div>`,
             );
             return `\n@@LHVISUAL${idx}@@\n`;
         },
     );
 
-    // 2. Unclosed trailing ```visual, ```mathboard, or ```mermaid fence during live streaming
-    work = work.replace(/^[ \t]*```(visual|mathboard|mermaid)[ \t]*\r?\n[\s\S]*$/im, (_m, rawKind: string) => {
+    // 2. Unclosed trailing ```visual, ```mathboard, ```mermaid, or ```solvegraph fence during live streaming
+    work = work.replace(/^[ \t]*```(visual|mathboard|mermaid|solvegraph)[ \t]*\r?\n[\s\S]*$/im, (_m, rawKind: string) => {
         const kind = rawKind.toLowerCase();
         const idx = stash.length;
-        stash.push(
-            `<div class="lh-visual-pending">Building ${kind === "mermaid" ? "diagram" : "interactive visual"}…</div>`,
-        );
+        const label =
+            kind === "mermaid"
+                ? "diagram"
+                : kind === "solvegraph"
+                  ? "solution flow graph"
+                  : "interactive visual";
+        stash.push(`<div class="lh-visual-pending">Building ${label}…</div>`);
         return `\n@@LHVISUAL${idx}@@\n`;
     });
 
@@ -289,7 +299,13 @@ function mdFragmentToHtml(fragment: string): string {
     const paragraphs = fragment.split(/\n{2,}/);
     return paragraphs
         .map((p) => {
-            if (p.trim().startsWith("@@LHCALLOUT") || p.trim().startsWith("@@LHVISUAL")) return p;
+            if (
+                p.trim().startsWith("@@LHCALLOUT") ||
+                p.trim().startsWith("@@LHVISUAL") ||
+                p.trim().startsWith("@@LHSOLUTION")
+            ) {
+                return p;
+            }
             const escaped = escapeHtml(p)
                 .replace(/\*\*([\s\S]+?)\*\*/g, "<strong>$1</strong>")
                 .replace(/(^|[^*])\*([^*\n]+)\*/g, "$1<em>$2</em>")
@@ -307,7 +323,7 @@ function mdFragmentToHtml(fragment: string): string {
  */
 export function splitMarkdownVisualSegments(md: string): Array<{ kind: "prose" | "visual"; raw: string }> {
     if (!md) return [];
-    const re = /^[ \t]*```(?:visual|mathboard|mermaid)[ \t]*\r?\n[\s\S]*?^[ \t]*```[ \t]*$/gim;
+    const re = /^[ \t]*```(?:visual|mathboard|mermaid|solvegraph)[ \t]*\r?\n[\s\S]*?^[ \t]*```[ \t]*$/gim;
     const out: Array<{ kind: "prose" | "visual"; raw: string }> = [];
     let last = 0;
     let m: RegExpExecArray | null;
@@ -330,7 +346,41 @@ export function splitMarkdownVisualSegments(md: string): Array<{ kind: "prose" |
 export function renderMarkdown(md: string): string {
     if (!md || !md.trim()) return "";
 
-    const { text: visualProtected, restore: restoreVisuals } = extractVisualPlaceholders(md);
+    // Extract collapsible :::solution ... ::: drawers first so nested math/visuals render cleanly
+    // and remain collapsed (spoiler-free) both during streaming and after completion.
+    const solutionStash: string[] = [];
+    const chevronSvg = `<svg class="lh-solution-drawer__chev" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6"/></svg>`;
+    let solutionProtected = md.replace(
+        /^[ \t]*:::solution(?:[ \t]+([^\r\n]+))?[ \t]*\r?\n([\s\S]*?)^[ \t]*:::[ \t]*$/gim,
+        (_m, customTitle: string | undefined, inner: string) => {
+            const title = (customTitle || "").trim() || "Show step-by-step solution";
+            const innerHtml = renderMarkdown(inner.trim());
+            const idx = solutionStash.length;
+            solutionStash.push(
+                `<details class="lh-solution-drawer"><summary class="lh-solution-drawer__summary">${chevronSvg}<span class="lh-solution-drawer__title">${escapeHtml(
+                    title,
+                )}</span><span class="lh-solution-drawer__hint">Click to expand</span></summary><div class="lh-solution-drawer__body">${innerHtml}</div></details>`,
+            );
+            return `\n@@LHSOLUTION${idx}@@\n`;
+        },
+    );
+    // Unclosed trailing :::solution during live streaming — keep collapsed so the answer is never spoiled
+    solutionProtected = solutionProtected.replace(
+        /^[ \t]*:::solution(?:[ \t]+([^\r\n]+))?[ \t]*\r?\n([\s\S]*)$/im,
+        (_m, customTitle: string | undefined, inner: string) => {
+            const title = (customTitle || "").trim() || "Preparing step-by-step solution…";
+            const innerHtml = inner.trim() ? renderMarkdown(inner.trim()) : "";
+            const idx = solutionStash.length;
+            solutionStash.push(
+                `<details class="lh-solution-drawer lh-solution-drawer--streaming"><summary class="lh-solution-drawer__summary">${chevronSvg}<span class="lh-solution-drawer__title">${escapeHtml(
+                    title,
+                )}</span><span class="lh-solution-drawer__hint">Writing…</span></summary><div class="lh-solution-drawer__body">${innerHtml}</div></details>`,
+            );
+            return `\n@@LHSOLUTION${idx}@@\n`;
+        },
+    );
+
+    const { text: visualProtected, restore: restoreVisuals } = extractVisualPlaceholders(solutionProtected);
     const { text: mathProtected, restore: restoreMath } = extractMathPlaceholders(visualProtected);
 
     // Transform SiYuan block references ((id "anchor")) / ((id 'anchor')) / ((id)) into interactive glass pills
@@ -374,8 +424,13 @@ export function renderMarkdown(md: string): string {
             .replace(/<p>\s*@@LHCALLOUT(\d+)@@\s*<\/p>/g, (_m, idx) => calloutStash[Number(idx)] ?? "")
             .replace(/@@LHCALLOUT(\d+)@@/g, (_m, idx) => calloutStash[Number(idx)] ?? "");
 
+    const restoreSolutions = (html: string): string =>
+        html
+            .replace(/<p>\s*@@LHSOLUTION(\d+)@@\s*<\/p>/g, (_m, idx) => solutionStash[Number(idx)] ?? "")
+            .replace(/@@LHSOLUTION(\d+)@@/g, (_m, idx) => solutionStash[Number(idx)] ?? "");
+
     const rendered = mdFragmentToHtml(processed);
-    return restoreVisuals(fixAssetImgSrc(restoreMath(restoreCallouts(rendered))));
+    return restoreSolutions(restoreVisuals(fixAssetImgSrc(restoreMath(restoreCallouts(rendered)))));
 }
 
 /**

@@ -186,7 +186,7 @@ export function titleFromPrompt(prompt: string): string {
 // ─── Native Message & Session Contracts ─────────────────────────────────────
 
 export type Phase3 = "probe" | "plan" | "teach";
-export type ActiveChatMode = "assistant" | "teach" | "practice";
+export type ActiveChatMode = "assistant" | "problem" | "teach" | "practice";
 export type ChatMode = "auto" | ActiveChatMode;
 export type ChatKind = ChatMode;
 

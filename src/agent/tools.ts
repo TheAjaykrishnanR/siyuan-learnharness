@@ -963,10 +963,13 @@ export function createPracticeToolSet(ctx: {
 // ─── 7. Auto Mode Switch Tool (switch_mode) ─────────────────────────────────
 
 const switchModeSchema = Type.Object({
-    mode: Type.Union([Type.Literal("assistant"), Type.Literal("teach"), Type.Literal("practice")], {
-        description:
-            "Target mode: 'assistant' (direct help without a larger goal), 'teach' (diagnostic probe + structured lesson), or 'practice' (targeted problems & hints).",
-    }),
+    mode: Type.Union(
+        [Type.Literal("assistant"), Type.Literal("problem"), Type.Literal("teach"), Type.Literal("practice")],
+        {
+            description:
+                "Target mode: 'assistant' (direct help without a larger goal), 'problem' (concept-first problem solving with a high-level flow graph and collapsible solution), 'teach' (diagnostic probe + structured lesson), or 'practice' (targeted problems & hints).",
+        },
+    ),
     reason: Type.Optional(
         Type.String({
             description: "Brief 1-sentence reason for switching mode based on the user's message.",
@@ -984,7 +987,7 @@ export function modeSwitchTool(ctx: {
         switch_mode: {
             name: "switch_mode",
             description:
-                "Switch the active mode of this Auto session based on the user's intent ('assistant', 'teach', or 'practice'). Call with NO preamble text; the target mode takes over immediately on the next step of this turn.",
+                "Switch the active mode of this Auto session based on the user's intent ('assistant', 'problem', 'teach', or 'practice'). Call with NO preamble text; the target mode takes over immediately on the next step of this turn.",
             parameters: switchModeSchema,
             execute: async (_id, args) => {
                 const schemaErrs = validateSchema(switchModeSchema, args);

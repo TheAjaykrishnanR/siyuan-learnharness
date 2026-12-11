@@ -45,6 +45,7 @@ import {
     buildAssistantSystemPrompt,
     buildPracticeSystemPrompt,
     buildProberSystemPrompt,
+    buildProblemSystemPrompt,
     buildTeacherSystemPrompt,
     INVISIBLE_SCAFFOLDING_DOCTRINE,
     MANGLISH_TEACHING_DOCTRINE,
@@ -248,11 +249,13 @@ export class SessionRunner {
             const rawPhase =
                 activeMode === "assistant"
                     ? "Assistant"
-                    : activeMode === "practice"
-                      ? "Practice"
-                      : hasProbeDone(record.messages)
-                        ? "Teacher"
-                        : "Prober";
+                    : activeMode === "problem"
+                      ? "Problem"
+                      : activeMode === "practice"
+                        ? "Practice"
+                        : hasProbeDone(record.messages)
+                          ? "Teacher"
+                          : "Prober";
             const phase = (record.kind ?? "auto") === "auto" ? `Auto (${rawPhase})` : rawPhase;
             const metaLines: string[] = [
                 `- Session title: ${record.title}`,
@@ -960,6 +963,19 @@ export class SessionRunner {
             });
             return {
                 systemPrompt: buildAssistantSystemPrompt({ manglish, autoRouting }),
+                tools,
+            };
+        }
+
+        if (activeMode === "problem") {
+            const tools = healToolRecord({
+                ...createAssistantQuestionTools(),
+                ...siyuanNoteTools(),
+                ...(settings.graphToolsEnabled ? proberGraphTools(graphDeps) : {}),
+                ...modeTools,
+            });
+            return {
+                systemPrompt: buildProblemSystemPrompt({ manglish, autoRouting }),
                 tools,
             };
         }

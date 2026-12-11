@@ -10,6 +10,7 @@ import {
     BookOpen,
     Check,
     ChevronDown,
+    Compass,
     createElement,
     Dumbbell,
     FileText,
@@ -107,6 +108,7 @@ const COLLAPSE_ICON_SVG = createElement(Minimize2, svgOpts(14)).outerHTML;
 const FILE_CHIP_SVG = createElement(FileText, svgOpts(13)).outerHTML;
 const AUTO_ICON_SVG = createElement(Sparkles, svgOpts(13)).outerHTML;
 const ASSISTANT_ICON_SVG = createElement(Zap, svgOpts(13)).outerHTML;
+const PROBLEM_ICON_SVG = createElement(Compass, svgOpts(13)).outerHTML;
 const TEACH_ICON_SVG = createElement(BookOpen, svgOpts(13)).outerHTML;
 const PRACTICE_ICON_SVG = createElement(Dumbbell, svgOpts(13)).outerHTML;
 const QUIZ_ICON_SVG = createElement(ListChecks, svgOpts(15)).outerHTML;
@@ -313,11 +315,15 @@ export class SiYuanBlockInput {
             let iconSvg = AUTO_ICON_SVG;
             let label = "Auto";
             let isTinted = false;
-            let title = "Mode: Auto (infers Assistant, Teach, or Practice)";
+            let title = "Mode: Auto (infers Assistant, Problem, Teach, or Practice)";
 
             if (mode === "auto") {
                 iconSvg = AUTO_ICON_SVG;
-                if (resolved === "teach") {
+                if (resolved === "problem") {
+                    label = "Auto · Problem";
+                    isTinted = true;
+                    title = "Mode: Auto (currently Problem — click to change)";
+                } else if (resolved === "teach") {
                     label = "Auto · Teach";
                     isTinted = true;
                     title = "Mode: Auto (currently Teach — click to change)";
@@ -333,6 +339,11 @@ export class SiYuanBlockInput {
                 iconSvg = ASSISTANT_ICON_SVG;
                 label = "Assistant";
                 title = "Mode: Assistant (direct help with all tools — click to change)";
+            } else if (mode === "problem") {
+                iconSvg = PROBLEM_ICON_SVG;
+                label = "Problem";
+                isTinted = true;
+                title = "Mode: Problem (concept radar, flow graph & collapsible solution — click to change)";
             } else if (mode === "teach") {
                 iconSvg = TEACH_ICON_SVG;
                 label = "Teach";
@@ -352,7 +363,7 @@ export class SiYuanBlockInput {
         }
         if (this.mechanicBtnEl) {
             const showMechanic =
-                mode === "teach" || (mode === "auto" && resolved !== "practice");
+                mode === "teach" || (mode === "auto" && resolved !== "practice" && resolved !== "problem");
             this.mechanicBtnEl.classList.toggle("fn__none", !showMechanic);
             this.mechanicBtnEl.innerHTML = isExplain ? EXPLAIN_ICON_SVG : QUIZ_ICON_SVG;
             this.mechanicBtnEl.classList.toggle("lh-composer-icon-btn--active", isExplain);
@@ -1091,15 +1102,17 @@ export class SiYuanBlockInput {
             {
                 id: "auto",
                 label: "Auto",
-                desc: "Infers Assistant, Teach, or Practice from your message",
+                desc: "Infers Assistant, Problem, Teach, or Practice from your message",
                 icon: AUTO_ICON_SVG,
                 badge:
                     activeMode === "auto" && resolved
-                        ? resolved === "teach"
-                            ? "Teach"
-                            : resolved === "practice"
-                              ? "Practice"
-                              : "Assistant"
+                        ? resolved === "problem"
+                            ? "Problem"
+                            : resolved === "teach"
+                              ? "Teach"
+                              : resolved === "practice"
+                                ? "Practice"
+                                : "Assistant"
                         : undefined,
             },
             {
@@ -1107,6 +1120,12 @@ export class SiYuanBlockInput {
                 label: "Assistant",
                 desc: "Direct help with all tools, no larger learning goal",
                 icon: ASSISTANT_ICON_SVG,
+            },
+            {
+                id: "problem",
+                label: "Problem",
+                desc: "Concept radar, high-level flow graph, and collapsible solution",
+                icon: PROBLEM_ICON_SVG,
             },
             {
                 id: "teach",
