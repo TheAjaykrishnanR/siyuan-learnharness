@@ -14,9 +14,7 @@
  * No create, update, append, rename, or delete endpoints are ever called or exposed.
  */
 
-import { getActiveEditor, insertContent } from "siyuan";
-
-import { fetchSyncPost, type IWebSocketData } from "siyuan";
+import { fetchSyncPost, getActiveEditor, getAllEditor, insertContent, type IProtyle, type IWebSocketData } from "siyuan";
 
 export interface SiyuanNotebook {
     id: string;
@@ -397,13 +395,106 @@ export async function readSiyuanImages(
     return out;
 }
 
-/** Return the SiYuan document ID of the currently focused/open editor tab, or null if none. */
+let lastKnownActiveDocId: string | null = null;
+
+/** Record the latest active SiYuan document ID (e.g. from `switch-protyle` / `loaded-protyle-static` events). */
+export function setLastActiveSiyuanDocId(docId: string | null | undefined): void {
+    const trimmed = typeof docId === "string" ? docId.trim() : "";
+    if (trimmed) {
+        lastKnownActiveDocId = trimmed;
+    }
+}
+
+/**
+ * Collect SiYuan's managed Protyle instances via official SDK APIs, active editor first,
+ * deduplicated by instance identity.
+ */
+function getManagedProtyles(): IProtyle[] {
+    const out: IProtyle[] = [];
+    const seen = new Set<IProtyle>();
+    const push = (p: IProtyle | undefined | null) => {
+        if (p && !seen.has(p)) {
+            seen.add(p);
+            out.push(p);
+        }
+    };
+
+    try {
+        if (typeof getActiveEditor === "function") {
+            push(getActiveEditor(false)?.protyle);
+        }
+    } catch {
+        // ignore
+    }
+
+    try {
+        const mobileProtyle = (window as any)?.siyuan?.mobile?.editor?.protyle as IProtyle | undefined;
+        push(mobileProtyle);
+    } catch {
+        // ignore
+    }
+
+    try {
+        if (typeof getAllEditor === "function") {
+            const editors = getAllEditor();
+            if (Array.isArray(editors)) {
+                for (const ed of editors) {
+                    push(ed?.protyle);
+                }
+            }
+        }
+    } catch {
+        // ignore
+    }
+
+    return out;
+}
+
+/** Return the SiYuan document ID of the currently focused/open editor tab (desktop & mobile), or null if none. */
 export function getActiveSiyuanDocId(): string | null {
-    if (typeof document === "undefined") return null;
-    const activeTitle =
-        (document.querySelector(".layout__wnd--active .protyle:not(.fn__none) .protyle-title") as HTMLElement | null) ??
-        (document.querySelector(".layout__center .protyle:not(.fn__none) .protyle-title") as HTMLElement | null);
-    return activeTitle?.dataset?.nodeId ?? null;
+    // 1. Official SiYuan `getActiveEditor(false)` API (desktop split-pane + mobile, works when dock has focus)
+    try {
+        const editorRootId = typeof getActiveEditor === "function" ? getActiveEditor(false)?.protyle?.block?.rootID : undefined;
+        if (typeof editorRootId === "string" && editorRootId.trim()) {
+            lastKnownActiveDocId = editorRootId.trim();
+            return lastKnownActiveDocId;
+        }
+    } catch {
+        // ignore
+    }
+
+    // 2. SiYuan Mobile editor runtime instance (works even when the mobile note view is hidden behind the plugin dock)
+    try {
+        const mobileRootId = (window as any)?.siyuan?.mobile?.editor?.protyle?.block?.rootID;
+        if (typeof mobileRootId === "string" && mobileRootId.trim()) {
+            lastKnownActiveDocId = mobileRootId.trim();
+            return lastKnownActiveDocId;
+        }
+    } catch {
+        // ignore
+    }
+
+    // 3. Last tracked active document from official `switch-protyle` / `loaded-protyle-static` events
+    if (lastKnownActiveDocId) {
+        return lastKnownActiveDocId;
+    }
+
+    // 4. Last-resort DOM fallback (desktop active/center panes, mobile `#editor`, or any mounted `.protyle-title`)
+    if (typeof document !== "undefined") {
+        const fallbackTitle =
+            (document.querySelector(".layout__wnd--active .protyle:not(.fn__none) .protyle-title") as HTMLElement | null) ??
+            (document.querySelector(".layout__center .protyle:not(.fn__none) .protyle-title") as HTMLElement | null) ??
+            (document.querySelector("#editor .protyle-title[data-node-id]") as HTMLElement | null) ??
+            (document.querySelector(".protyle:not(.fn__none) .protyle-title[data-node-id]") as HTMLElement | null) ??
+            (document.querySelector(".protyle .protyle-title[data-node-id]") as HTMLElement | null);
+        const domId = fallbackTitle?.dataset?.nodeId?.trim();
+        if (domId) {
+            lastKnownActiveDocId = domId;
+            return domId;
+        }
+    }
+
+    return null;
 }
 
 interface SavedFreehandStroke {
@@ -693,15 +784,30 @@ export async function captureBlockDrawingSnapshot(
 
     if (typeof document !== "undefined") {
         const escapedId = typeof CSS !== "undefined" && CSS.escape ? CSS.escape(blockId) : blockId.replace(/"/g, '\\"');
-        // Scope to .protyle-wysiwyg so we never match .protyle-breadcrumb__item[data-node-id],
-        // and check .layout__wnd--active explicitly before falling back to any visible .protyle.
-        const blockEl =
-            (document.querySelector(
-                `.layout__wnd--active .protyle:not(.fn__none) .protyle-wysiwyg [data-node-id="${escapedId}"]`,
-            ) as HTMLElement | null) ??
-            (document.querySelector(
-                `.protyle:not(.fn__none) .protyle-wysiwyg [data-node-id="${escapedId}"]`,
-            ) as HTMLElement | null);
+        // 1. Prefer official managed Protyle instances (active editor first, then all open editors)
+        let blockEl: HTMLElement | null = null;
+        for (const p of getManagedProtyles()) {
+            const wysiwygEl = p.wysiwyg?.element;
+            if (!wysiwygEl) continue;
+            const hit = wysiwygEl.querySelector(`[data-node-id="${escapedId}"]`) as HTMLElement | null;
+            if (hit) {
+                blockEl = hit;
+                break;
+            }
+        }
+        // 2. Last-resort DOM fallback scoped to .protyle-wysiwyg (never matches breadcrumbs)
+        if (!blockEl) {
+            blockEl =
+                (document.querySelector(
+                    `.layout__wnd--active .protyle:not(.fn__none) .protyle-wysiwyg [data-node-id="${escapedId}"]`,
+                ) as HTMLElement | null) ??
+                (document.querySelector(
+                    `.protyle:not(.fn__none) .protyle-wysiwyg [data-node-id="${escapedId}"]`,
+                ) as HTMLElement | null) ??
+                (document.querySelector(
+                    `#editor .protyle-wysiwyg [data-node-id="${escapedId}"]`,
+                ) as HTMLElement | null);
+        }
 
         if (blockEl) {
             // 1. Check same-origin iframes inside the block (including any <protyle-html> Shadow DOM)
@@ -744,26 +850,47 @@ export interface EditorDrawingBlockInfo {
 }
 
 function findOpenProtyleForDoc(docId?: string): HTMLElement | null {
+    // 1. Prefer official managed Protyle instances (active editor first, then all open editors)
+    const managed = getManagedProtyles();
+    if (managed.length > 0) {
+        if (docId) {
+            const byRoot = managed.find((p) => p.block?.rootID === docId && p.element);
+            if (byRoot?.element) return byRoot.element;
+
+            const escapedId = typeof CSS !== "undefined" && CSS.escape ? CSS.escape(docId) : docId.replace(/"/g, '\\"');
+            const byBlock = managed.find((p) =>
+                Boolean((p.wysiwyg?.element ?? p.element)?.querySelector(`[data-node-id="${escapedId}"]`)),
+            );
+            if (byBlock?.element) return byBlock.element;
+        } else {
+            const firstWithEl = managed.find((p) => Boolean(p.element));
+            if (firstWithEl?.element) return firstWithEl.element;
+        }
+    }
+
+    // 2. Last-resort DOM fallback
     if (typeof document === "undefined") return null;
     const visibleProtyles = Array.from(document.querySelectorAll(".protyle:not(.fn__none)")) as HTMLElement[];
-    if (visibleProtyles.length === 0) return null;
+    const candidateProtyles =
+        visibleProtyles.length > 0
+            ? visibleProtyles
+            : (Array.from(document.querySelectorAll("#editor .protyle, .protyle")) as HTMLElement[]);
+    if (candidateProtyles.length === 0) return null;
 
     if (docId) {
         const escapedId = typeof CSS !== "undefined" && CSS.escape ? CSS.escape(docId) : docId.replace(/"/g, '\\"');
-        // Prefer an open Protyle whose document root matches docId (active window first)
         const matchingTitle =
-            visibleProtyles.find(
+            candidateProtyles.find(
                 (p) =>
                     p.closest(".layout__wnd--active") &&
                     (p.querySelector(".protyle-title") as HTMLElement | null)?.dataset?.nodeId === docId,
             ) ??
-            visibleProtyles.find(
+            candidateProtyles.find(
                 (p) => (p.querySelector(".protyle-title") as HTMLElement | null)?.dataset?.nodeId === docId,
             );
         if (matchingTitle) return matchingTitle;
 
-        // Fallback: open Protyle containing that block ID
-        const matchingBlock = visibleProtyles.find((p) => Boolean(p.querySelector(`[data-node-id="${escapedId}"]`)));
+        const matchingBlock = candidateProtyles.find((p) => Boolean(p.querySelector(`[data-node-id="${escapedId}"]`)));
         if (matchingBlock) return matchingBlock;
         return null;
     }
@@ -771,7 +898,8 @@ function findOpenProtyleForDoc(docId?: string): HTMLElement | null {
     return (
         (document.querySelector(".layout__wnd--active .protyle:not(.fn__none)") as HTMLElement | null) ??
         (document.querySelector(".layout__center .protyle:not(.fn__none)") as HTMLElement | null) ??
-        visibleProtyles[0] ??
+        (document.querySelector("#editor .protyle") as HTMLElement | null) ??
+        candidateProtyles[0] ??
         null
     );
 }

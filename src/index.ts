@@ -9,6 +9,7 @@ import {
 import { getSiyuanAiProviders } from "./agent/llm-client";
 import { SessionRunner } from "./agent/session-runner";
 import "./index.scss";
+import { setLastActiveSiyuanDocId } from "./siyuan/client";
 import { SidebarView } from "./sidebar";
 import { SiYuanHarnessStores } from "./store/siyuan-store";
 import { escapeHtml } from "./ui/markdown";
@@ -33,6 +34,12 @@ export default class LearnHarnessPlugin extends Plugin {
     };
     private boundSyncEnd = () => {
         void this.stores?.reconcileAfterSync();
+    };
+    private boundProtyleActive = (e: CustomEvent<any>) => {
+        const rootId = e?.detail?.protyle?.block?.rootID;
+        if (typeof rootId === "string" && rootId.trim()) {
+            setLastActiveSiyuanDocId(rootId);
+        }
     };
 
     private hoverLearnBtn?: HTMLButtonElement;
@@ -94,6 +101,8 @@ export default class LearnHarnessPlugin extends Plugin {
         this.eventBus.on("click-blockicon", this.boundBlockIconMenu);
         this.eventBus.on("sync-start", this.boundSyncStart);
         this.eventBus.on("sync-end", this.boundSyncEnd);
+        this.eventBus.on("switch-protyle", this.boundProtyleActive);
+        this.eventBus.on("loaded-protyle-static", this.boundProtyleActive);
 
         // 4. Mount 1-click floating bulb button on hovered Protyle blocks
         this.mountBlockHoverButton();
@@ -108,6 +117,8 @@ export default class LearnHarnessPlugin extends Plugin {
         this.eventBus.off("click-blockicon", this.boundBlockIconMenu);
         this.eventBus.off("sync-start", this.boundSyncStart);
         this.eventBus.off("sync-end", this.boundSyncEnd);
+        this.eventBus.off("switch-protyle", this.boundProtyleActive);
+        this.eventBus.off("loaded-protyle-static", this.boundProtyleActive);
         this.unmountBlockHoverButton();
         this.sidebarView?.destroy();
         void this.stores.flushAll();
