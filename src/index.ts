@@ -53,6 +53,7 @@ export default class LearnHarnessPlugin extends Plugin {
         this.runner = new SessionRunner({
             chatStore: this.stores.chatStore,
             graphStore: this.stores.graphStore,
+            mistakeStore: this.stores.mistakeStore,
             settingsStore: this.stores.settingsStore,
         });
 

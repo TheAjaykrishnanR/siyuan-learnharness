@@ -98,6 +98,36 @@ export interface GraphNode {
     fragilityNotes?: string[];
 }
 
+// ─── Universal Mistake Database Contracts ───────────────────────────────────
+
+export type MistakeCategory =
+    | "recall_gap"
+    | "misapplied_law"
+    | "setup_geometry"
+    | "concept_trap"
+    | "algebra_careless";
+
+export type MistakeStatus = "active" | "resolved";
+
+export interface MistakeEntry {
+    id: string;
+    category: MistakeCategory;
+    topic: string;
+    tags: string[];
+    /** What cue in the problem should trigger awareness */
+    cue: string;
+    /** What went wrong in the learner's attempt or reasoning */
+    mistake: string;
+    /** Crisp 1-line rule to remember next time */
+    rule: string;
+    /** Number of times this mistake has been encountered */
+    count: number;
+    status: MistakeStatus;
+    createdAt: string;
+    lastSeenAt: string;
+    provenance: ProvenancePoint[];
+}
+
 export interface SessionCheckpoint {
     chatId: string;
     foldedAt: string;

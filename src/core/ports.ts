@@ -10,6 +10,9 @@ import type {
     CoverageEntry,
     GraphChain,
     GraphNode,
+    MistakeCategory,
+    MistakeEntry,
+    MistakeStatus,
     NotesSource,
     PlanTree,
     Position,
@@ -92,4 +95,33 @@ export interface GraphStore {
 export interface SettingsStore {
     get(): PluginSettings;
     save(patch: Partial<PluginSettings>): PluginSettings;
+}
+
+export interface LogMistakeInput {
+    /** Optional existing mistake ID to increment directly */
+    mistakeId?: string;
+    category: MistakeCategory;
+    topic: string;
+    tags?: string[];
+    cue: string;
+    mistake: string;
+    rule: string;
+    chatId?: string;
+    messageId?: string;
+}
+
+export interface LogMistakeResult {
+    entry: MistakeEntry;
+    merged: boolean;
+    previousCount: number;
+}
+
+export interface MistakeStore {
+    list(opts?: { status?: MistakeStatus | "all"; category?: MistakeCategory | "all" }): MistakeEntry[];
+    get(id: string): MistakeEntry | null;
+    log(input: LogMistakeInput): LogMistakeResult;
+    undoLog(id: string, previousCount: number): boolean;
+    setStatus(id: string, status: MistakeStatus): MistakeEntry | null;
+    delete(id: string): boolean;
+    search(query: string, opts?: { status?: MistakeStatus | "all"; limit?: number }): MistakeEntry[];
 }

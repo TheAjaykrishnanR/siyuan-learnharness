@@ -23,6 +23,9 @@ import {
     GraphChain,
     GraphNode,
     LhMessage,
+    MistakeCategory,
+    MistakeEntry,
+    MistakeStatus,
     NotesSource,
     PlanTree,
     Position,
@@ -36,6 +39,9 @@ import {
     DEFAULT_PLUGIN_SETTINGS,
     type ChatStore,
     type GraphStore,
+    type LogMistakeInput,
+    type LogMistakeResult,
+    type MistakeStore,
     type PluginSettings,
     type SettingsStore,
 } from "../core/ports";
@@ -47,6 +53,7 @@ const STORAGE_CHATS_LEGACY = "learnharness-chats.json";
 const STORAGE_CHATS_LEGACY_BACKUP = "learnharness-chats.legacy-backup.json";
 const STORAGE_CHATS_DIR = "chats";
 const STORAGE_GRAPH = "learnharness-graph.json";
+const STORAGE_MISTAKES = "learnharness-mistakes.json";
 const STORAGE_SETTINGS = "learnharness-settings.json";
 
 const DEFAULT_CHAT_TITLES = new Set([
@@ -70,7 +77,7 @@ interface DirEntry {
     updated?: number;
 }
 
-export type StoreChangeScope = "chats" | "graph" | "settings" | "all";
+export type StoreChangeScope = "chats" | "graph" | "mistakes" | "settings" | "all";
 
 export interface StoreChangeEvent {
     scope: StoreChangeScope;
@@ -381,9 +388,96 @@ function chatEqual(a: ChatRecord, b: ChatRecord): boolean {
     }
 }
 
+function normalizeTokenSet(text: string): Set<string> {
+    return new Set(
+        text
+            .toLowerCase()
+            .replace(/[^a-z0-9\s]/g, " ")
+            .split(/\s+/)
+            .filter((t) => t.length >= 3),
+    );
+}
+
+function tokenOverlapRatio(a: Set<string>, b: Set<string>): number {
+    if (a.size === 0 || b.size === 0) return 0;
+    let hits = 0;
+    for (const t of a) if (b.has(t)) hits++;
+    return hits / Math.min(a.size, b.size);
+}
+
+function normalizeMistakeList(raw: unknown): MistakeEntry[] {
+    if (!Array.isArray(raw)) return [];
+    const validCats = new Set<MistakeCategory>([
+        "recall_gap",
+        "misapplied_law",
+        "setup_geometry",
+        "concept_trap",
+        "algebra_careless",
+    ]);
+    const out: MistakeEntry[] = [];
+    for (const item of raw) {
+        if (!item || typeof item !== "object") continue;
+        const m = item as Partial<MistakeEntry>;
+        if (typeof m.id !== "string" || !m.id.trim()) continue;
+        const cat = validCats.has(m.category as MistakeCategory) ? (m.category as MistakeCategory) : "recall_gap";
+        out.push({
+            id: m.id.trim(),
+            category: cat,
+            topic: typeof m.topic === "string" && m.topic.trim() ? m.topic.trim() : "General",
+            tags: Array.isArray(m.tags) ? m.tags.map((t) => String(t).trim()).filter(Boolean) : [],
+            cue: typeof m.cue === "string" ? m.cue.trim() : "",
+            mistake: typeof m.mistake === "string" ? m.mistake.trim() : "",
+            rule: typeof m.rule === "string" ? m.rule.trim() : "",
+            count: typeof m.count === "number" && m.count >= 1 ? Math.floor(m.count) : 1,
+            status: m.status === "resolved" ? "resolved" : "active",
+            createdAt: typeof m.createdAt === "string" ? m.createdAt : new Date().toISOString(),
+            lastSeenAt: typeof m.lastSeenAt === "string" ? m.lastSeenAt : new Date().toISOString(),
+            provenance: Array.isArray(m.provenance) ? m.provenance : [],
+        });
+    }
+    return out;
+}
+
+function mergeMistakeLists(
+    local: readonly MistakeEntry[],
+    disk: readonly MistakeEntry[],
+    deletedIds: ReadonlySet<string>,
+): MistakeEntry[] {
+    const map = new Map<string, MistakeEntry>();
+    for (const src of [disk, local]) {
+        for (const m of src) {
+            if (!m || typeof m.id !== "string" || deletedIds.has(m.id)) continue;
+            const prev = map.get(m.id);
+            if (!prev) {
+                map.set(m.id, structuredClone(m));
+            } else {
+                const newer = (m.lastSeenAt || "").localeCompare(prev.lastSeenAt || "") >= 0 ? m : prev;
+                const older = newer === m ? prev : m;
+                map.set(m.id, {
+                    ...older,
+                    ...newer,
+                    count: Math.max(prev.count, m.count),
+                    tags: Array.from(new Set([...(prev.tags ?? []), ...(m.tags ?? [])])),
+                    provenance: dedupeProvenance(prev.provenance ?? [], m.provenance ?? []),
+                    createdAt: prev.createdAt < m.createdAt ? prev.createdAt : m.createdAt,
+                });
+            }
+        }
+    }
+    return Array.from(map.values());
+}
+
+function mistakesSignature(list: readonly MistakeEntry[]): string {
+    return list
+        .map((m) => `${m.id}:${m.count}:${m.status}:${m.lastSeenAt}`)
+        .sort()
+        .join("|");
+}
+
 export class SiYuanHarnessStores {
     public readonly chatStore: ChatStore;
     public readonly graphStore: GraphStore;
+    public readonly mistakeStore: MistakeStore;
     public readonly settingsStore: SettingsStore;
 
     private plugin: Plugin;
@@ -418,6 +512,13 @@ export class SiYuanHarnessStores {
     private lastKnownDiskGraphSig = "";
     private deletedGraphNodeIds = new Set<string>();
     private graphWriteQueue: Promise<void> = Promise.resolve();
+
+    private mistakes: MistakeEntry[] = [];
+    private mistakesSaveTimer: ReturnType<typeof setTimeout> | null = null;
+    private dirtyMistakes = false;
+    private lastKnownDiskMistakesSig = "";
+    private deletedMistakeIds = new Set<string>();
+    private mistakesWriteQueue: Promise<void> = Promise.resolve();
 
     private settingsDirty = false;
     private syncReconcileInFlight: Promise<void> | null = null;
@@ -606,6 +707,159 @@ export class SiYuanHarnessStores {
                 return { ...this.settings };
             },
         };
+
+        this.mistakeStore = {
+            list: (opts = {}): MistakeEntry[] => {
+                const statusFilter = opts.status ?? "all";
+                const catFilter = opts.category ?? "all";
+                return this.mistakes
+                    .filter((m) => (statusFilter === "all" ? true : m.status === statusFilter))
+                    .filter((m) => (catFilter === "all" ? true : m.category === catFilter))
+                    .map((m) => structuredClone(m))
+                    .sort((a, b) => {
+                        if (a.status !== b.status) return a.status === "active" ? -1 : 1;
+                        if (b.count !== a.count) return b.count - a.count;
+                        return b.lastSeenAt.localeCompare(a.lastSeenAt);
+                    });
+            },
+            get: (id: string): MistakeEntry | null => {
+                const found = this.mistakes.find((m) => m.id === id);
+                return found ? structuredClone(found) : null;
+            },
+            log: (input: LogMistakeInput): LogMistakeResult => {
+                const now = new Date().toISOString();
+                const cleanTopic = input.topic.trim() || "General";
+                const cleanCue = input.cue.trim();
+                const cleanMistake = input.mistake.trim();
+                const cleanRule = input.rule.trim();
+                const cleanTags = Array.from(
+                    new Set((input.tags ?? []).map((t) => t.trim().toLowerCase()).filter(Boolean)),
+                );
+                const prov: ProvenancePoint[] =
+                    input.chatId ? [{ chatId: input.chatId, messageId: input.messageId ?? "" }] : [];
+
+                // 1. Direct ID match
+                let existing = input.mistakeId
+                    ? this.mistakes.find((m) => m.id === input.mistakeId)
+                    : undefined;
+
+                // 2. Fuzzy semantic deduplication against existing mistakes
+                if (!existing) {
+                    const newTokens = normalizeTokenSet(`${cleanTopic} ${cleanCue} ${cleanMistake} ${cleanRule}`);
+                    let bestScore = 0;
+                    for (const candidate of this.mistakes) {
+                        if (candidate.category !== input.category) continue;
+                        const candTokens = normalizeTokenSet(
+                            `${candidate.topic} ${candidate.cue} ${candidate.mistake} ${candidate.rule}`,
+                        );
+                        const overlap = tokenOverlapRatio(newTokens, candTokens);
+                        if (overlap >= 0.62 && overlap > bestScore) {
+                            bestScore = overlap;
+                            existing = candidate;
+                        }
+                    }
+                }
+
+                if (existing) {
+                    const previousCount = existing.count;
+                    existing.count += 1;
+                    existing.status = "active";
+                    existing.lastSeenAt = now;
+                    if (cleanTags.length > 0) {
+                        existing.tags = Array.from(new Set([...existing.tags, ...cleanTags]));
+                    }
+                    if (prov.length > 0) {
+                        existing.provenance = dedupeProvenance(existing.provenance, prov);
+                    }
+                    this.deletedMistakeIds.delete(existing.id);
+                    this.scheduleMistakesSave();
+                    this.notify({ scope: "mistakes" });
+                    return { entry: structuredClone(existing), merged: true, previousCount };
+                }
+
+                const entry: MistakeEntry = {
+                    id: `mst_${Date.now().toString(36)}_${randomHex(3)}`,
+                    category: input.category,
+                    topic: cleanTopic,
+                    tags: cleanTags,
+                    cue: cleanCue,
+                    mistake: cleanMistake,
+                    rule: cleanRule,
+                    count: 1,
+                    status: "active",
+                    createdAt: now,
+                    lastSeenAt: now,
+                    provenance: prov,
+                };
+                this.mistakes.push(entry);
+                this.deletedMistakeIds.delete(entry.id);
+                this.scheduleMistakesSave();
+                this.notify({ scope: "mistakes" });
+                return { entry: structuredClone(entry), merged: false, previousCount: 0 };
+            },
+            undoLog: (id: string, previousCount: number): boolean => {
+                const idx = this.mistakes.findIndex((m) => m.id === id);
+                if (idx < 0) return false;
+                if (previousCount <= 0) {
+                    this.mistakes.splice(idx, 1);
+                    this.deletedMistakeIds.add(id);
+                } else {
+                    const entry = this.mistakes[idx]!;
+                    entry.count = Math.max(1, Math.min(entry.count - 1, previousCount));
+                }
+                this.scheduleMistakesSave();
+                this.notify({ scope: "mistakes" });
+                return true;
+            },
+            setStatus: (id: string, status: MistakeStatus): MistakeEntry | null => {
+                const found = this.mistakes.find((m) => m.id === id);
+                if (!found) return null;
+                found.status = status;
+                this.scheduleMistakesSave();
+                this.notify({ scope: "mistakes" });
+                return structuredClone(found);
+            },
+            delete: (id: string): boolean => {
+                const before = this.mistakes.length;
+                this.mistakes = this.mistakes.filter((m) => m.id !== id);
+                if (this.mistakes.length === before) return false;
+                this.deletedMistakeIds.add(id);
+                this.scheduleMistakesSave();
+                this.notify({ scope: "mistakes" });
+                return true;
+            },
+            search: (query: string, opts = {}): MistakeEntry[] => {
+                const statusFilter = opts.status ?? "active";
+                const limit = Math.max(1, Math.min(30, opts.limit ?? 8));
+                const pool = this.mistakes.filter((m) => (statusFilter === "all" ? true : m.status === statusFilter));
+                const q = query.trim().toLowerCase();
+                if (!q) {
+                    return pool
+                        .map((m) => structuredClone(m))
+                        .sort((a, b) => b.count - a.count || b.lastSeenAt.localeCompare(a.lastSeenAt))
+                        .slice(0, limit);
+                }
+                const qTokens = normalizeTokenSet(q);
+                const scored = pool
+                    .map((m) => {
+                        const hay = `${m.topic} ${m.tags.join(" ")} ${m.cue} ${m.mistake} ${m.rule}`.toLowerCase();
+                        let score = 0;
+                        if (hay.includes(q)) score += 3;
+                        const hTokens = normalizeTokenSet(hay);
+                        for (const t of qTokens) {
+                            if (hTokens.has(t)) score += 1.4;
+                            else if (hay.includes(t)) score += 0.7;
+                        }
+                        if (score > 0) score += Math.min(2, m.count * 0.25);
+                        return { m, score };
+                    })
+                    .filter((x) => x.score > 0)
+                    .sort((a, b) => b.score - a.score || b.m.count - a.m.count)
+                    .slice(0, limit)
+                    .map((x) => structuredClone(x.m));
+                return scored;
+            },
+        };
     }
 
     /**
@@ -710,6 +964,10 @@ export class SiYuanHarnessStores {
 
     private graphFilePath(): string {
         return `${this.pluginStorageRoot()}/${STORAGE_GRAPH}`;
+    }
+
+    private mistakesFilePath(): string {
+        return `${this.pluginStorageRoot()}/${STORAGE_MISTAKES}`;
     }
 
     private settingsFilePath(): string {
@@ -919,6 +1177,16 @@ export class SiYuanHarnessStores {
         } catch (err) {
             console.warn("[LearnHarness] Could not load graph:", err);
         }
+
+        try {
+            const rawMistakes = await this.readJsonFile<unknown>(this.mistakesFilePath());
+            if (Array.isArray(rawMistakes)) {
+                this.mistakes = normalizeMistakeList(rawMistakes);
+                this.lastKnownDiskMistakesSig = mistakesSignature(this.mistakes);
+            }
+        } catch (err) {
+            console.warn("[LearnHarness] Could not load mistakes:", err);
+        }
     }
 
     // ─── Sync Lifecycle Hooks (`sync-start` / `sync-end`) ───────────────────────
@@ -948,6 +1216,7 @@ export class SiYuanHarnessStores {
     private async doReconcileAfterSync(): Promise<void> {
         let chatsChanged = false;
         let graphChanged = false;
+        let mistakesChanged = false;
         let settingsChanged = false;
 
         // 1. Reconcile per-chat files
@@ -1091,7 +1360,44 @@ export class SiYuanHarnessStores {
             console.warn("[LearnHarness] Sync reconciliation failed for graph:", err);
         }
 
-        // 3. Reconcile settings if not locally dirty
+        // 3. Reconcile mistakes database
+        try {
+            const rawMistakes = await this.readJsonFile<unknown>(this.mistakesFilePath());
+            if (Array.isArray(rawMistakes)) {
+                const diskList = normalizeMistakeList(rawMistakes);
+                const diskSig = mistakesSignature(diskList);
+                const memSig = mistakesSignature(this.mistakes);
+                if (diskSig !== this.lastKnownDiskMistakesSig || diskSig !== memSig) {
+                    const merged = mergeMistakeLists(this.mistakes, diskList, this.deletedMistakeIds);
+                    const mergedSig = mistakesSignature(merged);
+                    this.mistakes = merged;
+                    if (mergedSig !== memSig) mistakesChanged = true;
+                    if (mergedSig !== diskSig) {
+                        await this.enqueueMistakesWrite(async () => {
+                            const ok = await this.writeJsonFile(this.mistakesFilePath(), this.mistakes);
+                            if (ok) {
+                                this.lastKnownDiskMistakesSig = mistakesSignature(this.mistakes);
+                                this.dirtyMistakes = false;
+                            }
+                        });
+                    } else {
+                        this.lastKnownDiskMistakesSig = diskSig;
+                    }
+                }
+            } else if (this.mistakes.length > 0) {
+                await this.enqueueMistakesWrite(async () => {
+                    const ok = await this.writeJsonFile(this.mistakesFilePath(), this.mistakes);
+                    if (ok) {
+                        this.lastKnownDiskMistakesSig = mistakesSignature(this.mistakes);
+                        this.dirtyMistakes = false;
+                    }
+                });
+            }
+        } catch (err) {
+            console.warn("[LearnHarness] Sync reconciliation failed for mistakes:", err);
+        }
+
+        // 4. Reconcile settings if not locally dirty
         if (!this.settingsDirty) {
             try {
                 const rawSettings = await this.readJsonFile<unknown>(this.settingsFilePath());
@@ -1107,7 +1413,7 @@ export class SiYuanHarnessStores {
             }
         }
 
-        if (chatsChanged || graphChanged) {
+        if (chatsChanged || graphChanged || mistakesChanged) {
             this.notify({ scope: "all" });
         } else if (settingsChanged) {
             this.notify({ scope: "settings" });
@@ -1155,6 +1461,41 @@ export class SiYuanHarnessStores {
         const next = this.graphWriteQueue.then(task, task);
         this.graphWriteQueue = next;
         return next;
+    }
+
+    private enqueueMistakesWrite(task: () => Promise<void>): Promise<void> {
+        const next = this.mistakesWriteQueue.then(task, task);
+        this.mistakesWriteQueue = next;
+        return next;
+    }
+
+    private scheduleMistakesSave(): void {
+        this.dirtyMistakes = true;
+        if (this.mistakesSaveTimer) clearTimeout(this.mistakesSaveTimer);
+        this.mistakesSaveTimer = setTimeout(() => {
+            this.mistakesSaveTimer = null;
+            void this.persistMistakes();
+        }, 150);
+    }
+
+    private async persistMistakes(): Promise<void> {
+        return this.enqueueMistakesWrite(async () => {
+            if (!this.dirtyMistakes) return;
+            const path = this.mistakesFilePath();
+            const rawDisk = await this.readJsonFile<unknown>(path);
+            if (Array.isArray(rawDisk)) {
+                const diskList = normalizeMistakeList(rawDisk);
+                const diskSig = mistakesSignature(diskList);
+                if (this.lastKnownDiskMistakesSig && diskSig !== this.lastKnownDiskMistakesSig) {
+                    this.mistakes = mergeMistakeLists(this.mistakes, diskList, this.deletedMistakeIds);
+                }
+            }
+            const ok = await this.writeJsonFile(path, this.mistakes);
+            if (ok) {
+                this.lastKnownDiskMistakesSig = mistakesSignature(this.mistakes);
+                this.dirtyMistakes = false;
+            }
+        });
     }
 
     private scheduleChatSave(chatId: string): void {
@@ -1240,12 +1581,21 @@ export class SiYuanHarnessStores {
             this.graphSaveTimer = null;
         }
 
+        const hadPendingMistakes = this.mistakesSaveTimer !== null || this.dirtyMistakes;
+        if (this.mistakesSaveTimer) {
+            clearTimeout(this.mistakesSaveTimer);
+            this.mistakesSaveTimer = null;
+        }
+
         const tasks: Array<Promise<unknown>> = [];
         for (const id of pendingChatIds) {
             tasks.push(this.persistChat(id));
         }
         if (hadPendingGraph) {
             tasks.push(this.persistGraph());
+        }
+        if (hadPendingMistakes) {
+            tasks.push(this.persistMistakes());
         }
         if (tasks.length > 0) {
             await Promise.all(tasks);

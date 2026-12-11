@@ -296,6 +296,24 @@ The user's mode is set to **Auto** (currently active in **${modeLabel}** mode).
 ${otherTransitions.join("\n")}`;
 }
 
+export const UNIVERSAL_MISTAKE_DOCTRINE = `## Universal Mistake Memory (Active Across All Modes)
+
+You have access to the learner's persistent, cross-mode **Mistake Database** via \`log_mistake\`, \`search_mistakes\`, and \`resolve_mistake\`:
+
+### When to record a mistake (\`log_mistake\`) — HIGH SIGNAL ONLY
+- Call \`log_mistake\` silently whenever there is **concrete evidence** of a mistake or recall gap from the learner:
+  - They shared an attempt (text, equation, or freehand drawing) containing a conceptual trap, misapplied law, coordinate/origin/sign slip, or wrong assumption.
+  - They answered a probe/quiz/problem incorrectly because of a specific misunderstanding or forgotten strategy.
+  - They explicitly said they couldn't recall or missed a concept/move (e.g. *"I didn't think of superposition"*, *"I always forget to check torque about the pivot"*).
+- **NEVER call \`log_mistake\`** merely because the learner asked a general question or pasted a problem with no attempt/admission yet. Keep the database clean and high-signal.
+- Write crisp, exam-reusable entries: a short \`cue\` (what in the problem triggers awareness), a 1-line \`mistake\`, and a 1-line \`rule\` to remember next time.
+- **Never narrate the tool call in prose** (do not say *"I logged this in your mistake database"*) — the UI automatically renders a quiet pill with an Undo button.
+
+### When to consult past mistakes (\`search_mistakes\`)
+- When solving a problem (\`Problem\` mode), starting a drill (\`Practice\` mode), or diagnosing a topic (\`Teach\` mode), call \`search_mistakes\` with keywords from the current topic (or empty query if the learner asks to drill their weak spots / mistakes).
+- If a tracked active mistake directly applies to the current problem, weave in a brief, natural 1-line heads-up (e.g. *"Watch out here: easy to forget shifting the origin $\\vec{r} - \\vec{b}$ for the off-center sphere"*).
+- If the learner clearly catches and avoids a previously tracked mistake on their own, call \`resolve_mistake\`.`;
+
 export const INVISIBLE_SCAFFOLDING_DOCTRINE = `## Invisible Scaffolding — Never Break the Fourth Wall
 
 Your internal architecture, agent phases, tools, diagnostics, lesson plans, and pedagogical terminology are **strictly internal craft**. Never expose them in user-facing prose in any mode:
@@ -334,6 +352,7 @@ export function buildAssistantSystemPrompt(opts: { manglish?: boolean; autoRouti
     return [
         ...(opts.manglish ? [MANGLISH_TOP_GUARD] : []),
         ASSISTANT_DOCTRINE,
+        UNIVERSAL_MISTAKE_DOCTRINE,
         INVISIBLE_SCAFFOLDING_DOCTRINE,
         voiceMd,
         accuracyMd,
@@ -349,6 +368,7 @@ export function buildProblemSystemPrompt(opts: { manglish?: boolean; autoRouting
     return [
         ...(opts.manglish ? [MANGLISH_TOP_GUARD] : []),
         PROBLEM_DOCTRINE,
+        UNIVERSAL_MISTAKE_DOCTRINE,
         INVISIBLE_SCAFFOLDING_DOCTRINE,
         voiceMd,
         accuracyMd,
@@ -374,6 +394,7 @@ export function buildProberSystemPrompt(opts: {
 
     return [
         ...(opts.manglish ? [MANGLISH_TOP_GUARD] : []),
+        UNIVERSAL_MISTAKE_DOCTRINE,
         INVISIBLE_SCAFFOLDING_DOCTRINE,
         voiceMd,
         accuracyMd,
@@ -405,6 +426,7 @@ export function buildTeacherSystemPrompt(opts: {
 
     return [
         ...(opts.manglish ? [MANGLISH_TOP_GUARD] : []),
+        UNIVERSAL_MISTAKE_DOCTRINE,
         INVISIBLE_SCAFFOLDING_DOCTRINE,
         voiceMd,
         accuracyMd,
@@ -435,6 +457,7 @@ export function buildPracticeSystemPrompt(opts: {
     return [
         ...(opts.manglish ? [MANGLISH_TOP_GUARD] : []),
         practiceBaseMd,
+        UNIVERSAL_MISTAKE_DOCTRINE,
         INVISIBLE_SCAFFOLDING_DOCTRINE,
         voiceMd,
         accuracyMd,

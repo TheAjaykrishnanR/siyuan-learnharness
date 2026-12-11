@@ -18,6 +18,8 @@ import {
     type ChatRecord,
     type LhAssistantMessage,
     type LhToolResultMessage,
+    type MistakeCategory,
+    type MistakeEntry,
     type NoteImageAttachment,
     type PlanTree,
     type ProbeAssessment,
@@ -51,6 +53,7 @@ import {
 } from "./siyuan/client";
 import type { SiYuanHarnessStores } from "./store/siyuan-store";
 import { KnowledgeGraphView } from "./ui/graph-view";
+import { MISTAKE_CATEGORY_META, MistakesView } from "./ui/mistakes-view";
 import { localStt } from "./ui/local-stt";
 import { escapeHtml, renderInlineMarkdown, renderMarkdown } from "./ui/markdown";
 import { cleanupVisuals, hydrateVisuals, patchStreamingMarkdown } from "./ui/visuals";
@@ -69,6 +72,7 @@ const ICON = {
     mic: `<svg class="lh-svg-icon" viewBox="0 0 24 24" width="12" height="12"><rect x="9" y="2" width="6" height="11" rx="3"/><path d="M5 10a7 7 0 0 0 14 0"/><path d="M12 17v4"/></svg>`,
     plus: `<svg class="lh-svg-icon" viewBox="0 0 24 24" width="15" height="15"><path d="M12 5v14"/><path d="M5 12h14"/></svg>`,
     graph: `<svg class="lh-svg-icon" viewBox="0 0 24 24" width="15" height="15"><circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="6" r="2.5"/><circle cx="12" cy="18" r="2.5"/><path d="M8.2 7.2 10.8 15.8"/><path d="M15.8 7.2 13.2 15.8"/><path d="M8.5 6h7"/></svg>`,
+    mistakes: `<svg class="lh-svg-icon" viewBox="0 0 24 24" width="15" height="15"><path d="M12 9v4"/><path d="M12 17h.01"/><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/></svg>`,
     trash: `<svg class="lh-svg-icon" viewBox="0 0 24 24" width="14" height="14"><path d="M3 6h18"/><path d="M8 6V4a1 1 0 0 1 1-1h6a1 1 0 0 1 1 1v2"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/></svg>`,
     settings: `<svg class="lh-svg-icon" viewBox="0 0 24 24" width="14" height="14"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 1 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 1 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 1 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 1 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>`,
     minimize: `<svg class="lh-svg-icon" viewBox="0 0 24 24" width="14" height="14"><path d="M5 12h14"/></svg>`,
@@ -117,7 +121,7 @@ export class SidebarView {
     private callbacks: SidebarCallbacks;
 
     private activeChatId: string | null = null;
-    private viewMode: "chat" | "chats" | "graph" = "chat";
+    private viewMode: "chat" | "chats" | "graph" | "mistakes" = "chat";
     private planExpanded = false;
     private chatViewDirty = false;
     private questionDraft: ActiveQuestionDraft | null = null;
@@ -142,9 +146,12 @@ export class SidebarView {
         previousBlockText?: string;
     } | null = null;
     private graphBtnEl!: HTMLElement;
+    private mistakesBtnEl!: HTMLElement;
+    private mistakesBadgeEl!: HTMLElement;
     private planStripEl!: HTMLElement;
     private chatBodyEl!: HTMLElement;
     private graphBodyEl!: HTMLElement;
+    private mistakesBodyEl!: HTMLElement;
     private streamEl!: HTMLElement;
     private scrollBottomBtnEl!: HTMLElement;
     private streamingSlotEl!: HTMLElement;
@@ -163,6 +170,7 @@ export class SidebarView {
     private questionFreehandIframe: HTMLIFrameElement | null = null;
     private boundFreehandMessageListener?: (e: MessageEvent) => void;
     private graphView: KnowledgeGraphView | null = null;
+    private mistakesView: MistakesView | null = null;
 
     private unsubStore: (() => void) | null = null;
     private unsubRunner: (() => void) | null = null;
@@ -211,6 +219,13 @@ export class SidebarView {
                 }
                 return;
             }
+            if (ev.scope === "mistakes") {
+                this.syncMistakesBadge();
+                if (this.viewMode === "mistakes") {
+                    this.mistakesView?.refresh();
+                }
+                return;
+            }
 
             // scope === "chats" | "all"
             if (!this.activeChatId || !this.stores.peekChat(this.activeChatId)) {
@@ -228,8 +243,11 @@ export class SidebarView {
                 }
             }
             this.renderHeaderSelect();
+            this.syncMistakesBadge();
             if (this.viewMode === "graph") {
                 this.graphView?.refresh();
+            } else if (this.viewMode === "mistakes") {
+                this.mistakesView?.refresh();
             } else if (this.viewMode === "chat") {
                 if (ev.chatId && ev.chatId !== this.activeChatId) return;
                 this.renderPlanStrip();
@@ -377,6 +395,7 @@ export class SidebarView {
         cleanupVisuals(this.rootElement);
         this.blockInput?.destroy();
         this.graphView?.destroy();
+        this.mistakesView?.destroy();
     }
 
     private destroyQuestionMiniEditors(): void {
@@ -624,6 +643,10 @@ export class SidebarView {
                         <button type="button" class="lh-header-icon-btn lh-graph-toggle-btn" title="Knowledge Graph" aria-label="Toggle Knowledge Graph" data-action="toggle-graph">
                             ${ICON.graph}
                         </button>
+                        <button type="button" class="lh-header-icon-btn lh-mistakes-toggle-btn" title="Mistake Database" aria-label="Toggle Mistake Database" data-action="toggle-mistakes">
+                            ${ICON.mistakes}
+                            <span class="lh-mistakes-btn-badge fn__none"></span>
+                        </button>
                         <button type="button" class="lh-header-icon-btn" title="Settings" aria-label="Settings" data-action="open-settings">
                             ${ICON.settings}
                         </button>
@@ -683,6 +706,7 @@ export class SidebarView {
                 </div>
 
                 <div class="lh-graph-drawer" style="display:none;"></div>
+                <div class="lh-mistakes-drawer" style="display:none;"></div>
                 <div class="lh-selection-bar fn__none" role="toolbar" aria-label="Ask about selected text">
                     <button type="button" class="lh-selection-bar__btn" data-sel-action="explain" title="Break down this statement">${ICON.help}<span>Don't follow</span></button>
                     <button type="button" class="lh-selection-bar__btn" data-sel-action="bridge" title="Explain how this follows from the previous step">${ICON.bridge}<span>Why it follows</span></button>
@@ -701,9 +725,12 @@ export class SidebarView {
         this.sessionListEl = this.rootElement.querySelector(".lh-chats-view__list") as HTMLElement;
         this.selectionBarEl = this.rootElement.querySelector(".lh-selection-bar") as HTMLElement;
         this.graphBtnEl = this.rootElement.querySelector(".lh-graph-toggle-btn") as HTMLElement;
+        this.mistakesBtnEl = this.rootElement.querySelector(".lh-mistakes-toggle-btn") as HTMLElement;
+        this.mistakesBadgeEl = this.rootElement.querySelector(".lh-mistakes-btn-badge") as HTMLElement;
         this.planStripEl = this.rootElement.querySelector(".lh-plan-strip") as HTMLElement;
         this.chatBodyEl = this.rootElement.querySelector(".lh-chat-main") as HTMLElement;
         this.graphBodyEl = this.rootElement.querySelector(".lh-graph-drawer") as HTMLElement;
+        this.mistakesBodyEl = this.rootElement.querySelector(".lh-mistakes-drawer") as HTMLElement;
         this.streamEl = this.rootElement.querySelector(".lh-chat-stream") as HTMLElement;
         this.scrollBottomBtnEl = this.rootElement.querySelector(".lh-scroll-bottom-btn") as HTMLElement;
         this.streamingSlotEl = this.rootElement.querySelector(".lh-streaming-slot") as HTMLElement;
@@ -836,21 +863,61 @@ export class SidebarView {
             getActiveChatId: () => this.activeChatId,
         });
 
+        this.mistakesView = new MistakesView(this.mistakesBodyEl, this.stores, {
+            onOpenChat: (chatId) => this.selectChat(chatId),
+            onPracticeMistakes: (entries) => this.launchPracticeFromMistakes(entries),
+        });
+
+        this.syncMistakesBadge();
         this.bindEvents();
         this.renderAllChat();
     }
 
+    private syncMistakesBadge(): void {
+        if (!this.mistakesBadgeEl) return;
+        const count = this.stores.mistakeStore.list({ status: "active" }).length;
+        if (count > 0) {
+            this.mistakesBadgeEl.textContent = count > 99 ? "99+" : String(count);
+            this.mistakesBadgeEl.classList.remove("fn__none");
+        } else {
+            this.mistakesBadgeEl.textContent = "";
+            this.mistakesBadgeEl.classList.add("fn__none");
+        }
+    }
+
+    private launchPracticeFromMistakes(entries: MistakeEntry[]): void {
+        if (entries.length === 0) return;
+        const title =
+            entries.length === 1
+                ? `Drill: ${entries[0]!.topic}`
+                : `Mistake Drill (${entries.length} traps)`;
+        const chat = this.stores.chatStore.createChat({ title, kind: "practice" });
+        const summaryLines = entries.map(
+            (m, i) =>
+                `${i + 1}. [${m.topic} · ${m.category} · ×${m.count}] Cue: ${m.cue} | Trap: ${m.mistake} | Rule: ${m.rule}`,
+        );
+        const prompt =
+            entries.length === 1
+                ? `Drill me on this specific recurring mistake so I build the instinct to catch it:\n\n${summaryLines[0]}`
+                : `Drill me with targeted exam-style problems specifically designed to test and fix these recurring mistakes:\n\n${summaryLines.join("\n")}`;
+        this.selectChat(chat.id);
+        void this.runner.sendUserMessage(chat.id, prompt);
+    }
+
     private syncViewMode(): void {
         const isGraph = this.viewMode === "graph";
+        const isMistakes = this.viewMode === "mistakes";
         const isChats = this.viewMode === "chats";
         const isChat = this.viewMode === "chat";
 
         this.chatBodyEl.style.display = isChat ? "flex" : "none";
         this.chatsViewEl.style.display = isChats ? "flex" : "none";
         this.graphBodyEl.style.display = isGraph ? "flex" : "none";
+        this.mistakesBodyEl.style.display = isMistakes ? "flex" : "none";
         if (!isChat) this.planStripEl.style.display = "none";
 
         this.graphBtnEl.classList.toggle("lh-icon-active", isGraph);
+        this.mistakesBtnEl.classList.toggle("lh-icon-active", isMistakes);
         this.backBtnEl.classList.toggle("lh-icon-active", isChats);
         this.backBtnEl.title = isChat ? "All Chats" : "Back to Chat";
 
@@ -858,6 +925,8 @@ export class SidebarView {
 
         if (isGraph) {
             window.requestAnimationFrame(() => this.graphView?.refresh());
+        } else if (isMistakes) {
+            window.requestAnimationFrame(() => this.mistakesView?.refresh());
         } else if (isChats) {
             window.requestAnimationFrame(() => this.sessionSearchEl?.focus());
         } else if (this.chatViewDirty) {
@@ -915,6 +984,9 @@ export class SidebarView {
             } else if (this.viewMode === "graph") {
                 this.sessionTitleEl.textContent = "Knowledge Graph";
                 this.sessionTitleEl.title = "Knowledge Graph";
+            } else if (this.viewMode === "mistakes") {
+                this.sessionTitleEl.textContent = "Mistake Database";
+                this.sessionTitleEl.title = "Mistake Database";
             } else {
                 const rawTitle = activeChat?.title?.trim();
                 this.sessionTitleEl.textContent = rawTitle && rawTitle !== "New Chat" ? rawTitle : "";
@@ -1362,7 +1434,8 @@ export class SidebarView {
                     block.name.startsWith("siyuan_") ||
                     block.name === "list_sessions" ||
                     block.name === "list_propositions" ||
-                    block.name === "inspect_topic_mindset"
+                    block.name === "inspect_topic_mindset" ||
+                    block.name === "search_mistakes"
                 ) {
                     const summary = this.describeReadToolCall(block.name, block.arguments);
                     parts.push(`
@@ -1372,6 +1445,50 @@ export class SidebarView {
                                 res ? res.content.map((c) => c.text).join("\n") : "Reading...",
                             )}</pre>
                         </details>
+                    `);
+                    continue;
+                }
+
+                // Quiet mistake logged pill with 1-click Undo
+                if (block.name === "log_mistake" && res && !res.isError) {
+                    const d = (res.details ?? {}) as {
+                        mistakeId?: string;
+                        previousCount?: number;
+                        count?: number;
+                        category?: MistakeCategory;
+                        topic?: string;
+                        cue?: string;
+                        rule?: string;
+                    };
+                    const catMeta =
+                        (d.category && MISTAKE_CATEGORY_META[d.category]) || MISTAKE_CATEGORY_META.recall_gap;
+                    const labelText = d.cue || d.topic || "Mistake noted";
+                    const countBadge = typeof d.count === "number" && d.count > 1 ? ` ×${d.count}` : "";
+                    const stillExists = d.mistakeId ? Boolean(this.stores.mistakeStore.get(d.mistakeId)) : false;
+                    parts.push(`
+                        <div class="lh-mistake-pill">
+                            <span class="lh-mistake-pill__dot" style="background:${catMeta.color}"></span>
+                            <span class="lh-mistake-pill__cat">${escapeHtml(catMeta.label)}</span>
+                            <span class="lh-mistake-pill__text">${escapeHtml(labelText)}${escapeHtml(countBadge)}</span>
+                            ${
+                                d.mistakeId && stillExists
+                                    ? `<button type="button" class="lh-mistake-pill__undo" data-action="undo-mistake" data-mistake-id="${escapeHtml(
+                                          d.mistakeId,
+                                      )}" data-prev-count="${Number(d.previousCount ?? 0)}">Undo</button>`
+                                    : `<span class="lh-mistake-pill__undone">Removed</span>`
+                            }
+                        </div>
+                    `);
+                    continue;
+                }
+
+                // Quiet mistake resolved pill
+                if (block.name === "resolve_mistake" && res && !res.isError) {
+                    const d = (res.details ?? {}) as { topic?: string; cue?: string };
+                    parts.push(`
+                        <div class="lh-mistake-pill lh-mistake-pill--resolved">
+                            ${ICON.check}<span>Resolved mistake: ${escapeHtml(d.cue || d.topic || "Marked fixed")}</span>
+                        </div>
                     `);
                     continue;
                 }
@@ -1558,6 +1675,10 @@ export class SidebarView {
         }
         if (name === "inspect_topic_mindset") {
             return `Checked topic mindset: "${String(args.query ?? "")}"`;
+        }
+        if (name === "search_mistakes") {
+            const q = String(args.query ?? "").trim();
+            return q ? `Checked mistake history: "${q}"` : "Checked top active mistakes";
         }
         return "Checked Knowledge Graph";
     }
@@ -2183,6 +2304,16 @@ export class SidebarView {
             } else if (action === "toggle-graph") {
                 this.viewMode = this.viewMode === "graph" ? "chat" : "graph";
                 this.syncViewMode();
+            } else if (action === "toggle-mistakes") {
+                this.viewMode = this.viewMode === "mistakes" ? "chat" : "mistakes";
+                this.syncViewMode();
+            } else if (action === "undo-mistake") {
+                const mistakeId = target.dataset.mistakeId || "";
+                const prevCount = Number(target.dataset.prevCount ?? 0);
+                if (mistakeId && this.stores.mistakeStore.undoLog(mistakeId, prevCount)) {
+                    target.outerHTML = `<span class="lh-mistake-pill__undone">Undone</span>`;
+                    showMessage("Mistake log undone.", 1800, "info");
+                }
             } else if (action === "delete-chat") {
                 if (!this.activeChatId) return;
                 this.runner.abortTurn(this.activeChatId);

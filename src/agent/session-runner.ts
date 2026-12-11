@@ -32,7 +32,7 @@ import {
     newThinkingMessage,
     newUserMessage,
 } from "../core/messages";
-import type { ChatStore, GraphStore, SettingsStore } from "../core/ports";
+import type { ChatStore, GraphStore, MistakeStore, SettingsStore } from "../core/ports";
 import {
     buildAnswer,
     buildQuestionDataFromToolCall,
@@ -57,6 +57,7 @@ import {
     createPracticeToolSet,
     createQuestionTools,
     healToolRecord,
+    mistakeTools,
     modeSwitchTool,
     planTools,
     probeDoneTool,
@@ -68,6 +69,7 @@ import {
 export interface SessionRunnerDeps {
     chatStore: ChatStore;
     graphStore: GraphStore;
+    mistakeStore: MistakeStore;
     settingsStore: SettingsStore;
 }
 
@@ -953,12 +955,17 @@ export class SessionRunner {
                   onModeSwitched: opts.onModeSwitched,
               })
             : {};
+        const universalMistakeTools = mistakeTools({
+            chatId: record.id,
+            mistakeStore: this.deps.mistakeStore,
+        });
 
         if (activeMode === "assistant") {
             const tools = healToolRecord({
                 ...createAssistantQuestionTools(),
                 ...siyuanNoteTools(),
                 ...(settings.graphToolsEnabled ? proberGraphTools(graphDeps) : {}),
+                ...universalMistakeTools,
                 ...modeTools,
             });
             return {
@@ -972,6 +979,7 @@ export class SessionRunner {
                 ...createAssistantQuestionTools(),
                 ...siyuanNoteTools(),
                 ...(settings.graphToolsEnabled ? proberGraphTools(graphDeps) : {}),
+                ...universalMistakeTools,
                 ...modeTools,
             });
             return {
@@ -990,6 +998,7 @@ export class SessionRunner {
                         graphDeps,
                         graphNodes: () => getGraph(this.deps.graphStore).nodes,
                     }),
+                    ...universalMistakeTools,
                     ...modeTools,
                 }),
             };
@@ -1013,6 +1022,7 @@ export class SessionRunner {
                 }),
                 ...siyuanNoteTools(),
                 ...(settings.graphToolsEnabled ? proberGraphTools(graphDeps) : {}),
+                ...universalMistakeTools,
                 ...modeTools,
             });
             return {
@@ -1032,6 +1042,7 @@ export class SessionRunner {
             }),
             ...siyuanNoteTools(),
             ...(settings.graphToolsEnabled ? proberGraphTools(graphDeps) : {}),
+            ...universalMistakeTools,
             ...modeTools,
         });
         return {

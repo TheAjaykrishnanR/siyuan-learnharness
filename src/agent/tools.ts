@@ -13,6 +13,7 @@ import {
     probeDoneInputSchema,
     type ActiveChatMode,
     type GraphNode,
+    type MistakeCategory,
 } from "../core/contracts";
 import { healEncodedArguments } from "../core/argument-heal";
 import {
@@ -25,7 +26,7 @@ import {
 import { parseMermaidPlan } from "../core/mermaid-plan";
 import { activeProblemOf, danglingQuestionOf, hasProbeDone } from "../core/messages";
 import { createTree, PlanTreeError } from "../core/plan-tree";
-import type { ChatStore } from "../core/ports";
+import type { ChatStore, MistakeStore } from "../core/ports";
 import {
     askInputSchema,
     askOptionProblems,
@@ -1024,6 +1025,190 @@ export function modeSwitchTool(ctx: {
                         reason: typeof args.reason === "string" ? args.reason : undefined,
                         dismissActiveProblemId: activeProb?.toolCallId,
                     },
+                };
+            },
+        },
+    };
+}
+
+// ─── 8. Universal Mistake Database Tools (all modes) ────────────────────────
+
+const MISTAKE_CATEGORIES = new Set<MistakeCategory>([
+    "recall_gap",
+    "misapplied_law",
+    "setup_geometry",
+    "concept_trap",
+    "algebra_careless",
+]);
+
+const logMistakeSchema = Type.Object({
+    category: Type.Union(
+        [
+            Type.Literal("recall_gap"),
+            Type.Literal("misapplied_law"),
+            Type.Literal("setup_geometry"),
+            Type.Literal("concept_trap"),
+            Type.Literal("algebra_careless"),
+        ],
+        {
+            description:
+                "Failure type: 'recall_gap' (missed a strategy/concept trigger), 'misapplied_law' (used a law where its condition fails), 'setup_geometry' (origin shift, sign, FBD, coordinate/limits error), 'concept_trap' (conceptual misconception), or 'algebra_careless' (factor/unit/arithmetic slip).",
+        },
+    ),
+    topic: Type.String({
+        minLength: 1,
+        description: "Short topic/chapter name (e.g. 'Electrostatics', 'Rotational Mechanics', 'Quantum Mechanics').",
+    }),
+    cue: Type.String({
+        minLength: 1,
+        description: "The concrete cue in the problem that should trigger awareness next time (1 short phrase).",
+    }),
+    mistake: Type.String({
+        minLength: 1,
+        description: "What went wrong in the learner's attempt, drawing, reasoning, or recall (1 concise sentence).",
+    }),
+    rule: Type.String({
+        minLength: 1,
+        description: "Crisp 1-line rule / takeaway to remember next time (may include inline LaTeX).",
+    }),
+    tags: Type.Optional(
+        Type.Array(Type.String(), {
+            description: "Optional 1–4 short lowercase tags (e.g. ['superposition', 'cavity', 'gauss-law']).",
+        }),
+    ),
+    mistakeId: Type.Optional(
+        Type.String({
+            description: "Optional existing mistake ID returned by search_mistakes if this is a repeat of that exact mistake.",
+        }),
+    ),
+});
+
+const searchMistakesSchema = Type.Object({
+    query: Type.Optional(
+        Type.String({
+            description:
+                "Topic or concept keywords (e.g. 'electrostatics cavity superposition'). Leave empty to retrieve the learner's top recurring active mistakes.",
+        }),
+    ),
+    status: Type.Optional(
+        Type.Union([Type.Literal("active"), Type.Literal("resolved"), Type.Literal("all")], {
+            description: "Filter by status (default 'active').",
+        }),
+    ),
+    limit: Type.Optional(
+        Type.Number({
+            description: "Maximum entries to return (default 8).",
+        }),
+    ),
+});
+
+const resolveMistakeSchema = Type.Object({
+    mistakeId: Type.String({
+        minLength: 1,
+        description: "The mistake ID (e.g. 'mst_...') to mark as resolved after the learner demonstrates they have overcome it.",
+    }),
+});
+
+export function mistakeTools(ctx: {
+    chatId: string;
+    mistakeStore: MistakeStore;
+}): Record<string, AgentToolDefinition> {
+    return {
+        log_mistake: {
+            name: "log_mistake",
+            description:
+                "Silently record (or increment the recurrence count of) a genuine mistake or recall gap observed in the learner's attempt, drawing, wrong answer, or explicit admission. NEVER call this just because the learner asked a question without an attempt/admission. Automatically deduplicates and merges repeats.",
+            parameters: logMistakeSchema,
+            execute: async (_id, args) => {
+                const errs = validateSchema(logMistakeSchema, args);
+                if (errs.length > 0) return invalidInputResult("log_mistake", errs);
+
+                const category = String(args.category) as MistakeCategory;
+                if (!MISTAKE_CATEGORIES.has(category)) {
+                    return invalidInputResult("log_mistake", [`Invalid category "${category}"`]);
+                }
+
+                const result = ctx.mistakeStore.log({
+                    mistakeId: typeof args.mistakeId === "string" ? args.mistakeId.trim() || undefined : undefined,
+                    category,
+                    topic: String(args.topic ?? "").trim(),
+                    cue: String(args.cue ?? "").trim(),
+                    mistake: String(args.mistake ?? "").trim(),
+                    rule: String(args.rule ?? "").trim(),
+                    tags: Array.isArray(args.tags) ? args.tags.map((t) => String(t)) : [],
+                    chatId: ctx.chatId,
+                });
+
+                return {
+                    text: JSON.stringify({
+                        ok: true,
+                        mistakeId: result.entry.id,
+                        merged: result.merged,
+                        count: result.entry.count,
+                        topic: result.entry.topic,
+                    }),
+                    details: {
+                        ok: true,
+                        mistakeId: result.entry.id,
+                        merged: result.merged,
+                        previousCount: result.previousCount,
+                        count: result.entry.count,
+                        category: result.entry.category,
+                        topic: result.entry.topic,
+                        cue: result.entry.cue,
+                        mistake: result.entry.mistake,
+                        rule: result.entry.rule,
+                    },
+                };
+            },
+        },
+
+        search_mistakes: {
+            name: "search_mistakes",
+            description:
+                "Search the learner's universal Mistake Database across all past sessions (any mode). Pass topic/concept keywords to check for known blindspots on the current problem, or omit/pass empty query to list their most frequent active mistakes.",
+            parameters: searchMistakesSchema,
+            execute: async (_id, args) => {
+                const query = typeof args.query === "string" ? args.query : "";
+                const status =
+                    args.status === "resolved" || args.status === "all" ? args.status : "active";
+                const limit = typeof args.limit === "number" ? args.limit : 8;
+                const matches = ctx.mistakeStore.search(query, { status, limit });
+                if (matches.length === 0) {
+                    return {
+                        text: query.trim()
+                            ? `(no ${status} mistakes matched "${query.trim()}")`
+                            : `(no ${status} mistakes logged yet)`,
+                        details: { count: 0 },
+                    };
+                }
+                const lines = matches.map(
+                    (m) =>
+                        `[${m.id}] (${m.category}, ×${m.count}, ${m.status}, topic: ${m.topic})\n  Cue: ${m.cue}\n  Mistake: ${m.mistake}\n  Rule: ${m.rule}`,
+                );
+                return {
+                    text: lines.join("\n\n"),
+                    details: { count: matches.length, ids: matches.map((m) => m.id) },
+                };
+            },
+        },
+
+        resolve_mistake: {
+            name: "resolve_mistake",
+            description:
+                "Mark a previously tracked mistake as resolved when the learner clearly demonstrates they caught and avoided that trap on their own.",
+            parameters: resolveMistakeSchema,
+            execute: async (_id, args) => {
+                const errs = validateSchema(resolveMistakeSchema, args);
+                if (errs.length > 0) return invalidInputResult("resolve_mistake", errs);
+                const id = String(args.mistakeId).trim();
+                const updated = ctx.mistakeStore.setStatus(id, "resolved");
+                if (!updated) {
+                    return invalidInputResult("resolve_mistake", [`Mistake not found: ${id}`]);
+                }
+                return {
+                    text: JSON.stringify({ ok: true, mistakeId: updated.id, status: "resolved" }),
+                    details: { ok: true, mistakeId: updated.id, topic: updated.topic, cue: updated.cue },
                 };
             },
         },
