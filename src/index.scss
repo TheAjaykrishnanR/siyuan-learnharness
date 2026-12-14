@@ -5071,3 +5071,23 @@
         background: rgba(52, 211, 153, 0.08);
     }
 }
+
+@keyframes lh-jump-pulse {
+    0% {
+        background-color: color-mix(in srgb, var(--b3-theme-primary) 26%, transparent);
+        box-shadow: 0 0 0 2px color-mix(in srgb, var(--b3-theme-primary) 55%, transparent);
+    }
+    70% {
+        background-color: color-mix(in srgb, var(--b3-theme-primary) 16%, transparent);
+        box-shadow: 0 0 0 2px color-mix(in srgb, var(--b3-theme-primary) 30%, transparent);
+    }
+    100% {
+        background-color: transparent;
+        box-shadow: 0 0 0 2px transparent;
+    }
+}
+
+.lh-jump-highlight {
+    border-radius: 6px;
+    animation: lh-jump-pulse 2.2s ease-out forwards;
+}

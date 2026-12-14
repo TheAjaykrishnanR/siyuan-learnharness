@@ -10,7 +10,7 @@ import { getSiyuanAiProviders } from "./agent/llm-client";
 import { SessionRunner } from "./agent/session-runner";
 import "./index.scss";
 import { setLastActiveSiyuanDocId } from "./siyuan/client";
-import { SidebarView } from "./sidebar";
+import { parseLearnHarnessDeepLink, SidebarView } from "./sidebar";
 import { SiYuanHarnessStores } from "./store/siyuan-store";
 import { escapeHtml } from "./ui/markdown";
 
@@ -29,6 +29,7 @@ export default class LearnHarnessPlugin extends Plugin {
     private boundDocTreeMenu = this.onDocTreeMenu.bind(this);
     private boundEditorTitleMenu = this.onEditorTitleMenu.bind(this);
     private boundBlockIconMenu = this.onBlockIconMenu.bind(this);
+    private boundPluginUrl = this.onPluginUrl.bind(this);
     private boundSyncStart = () => {
         void this.stores?.prepareForSync();
     };
@@ -82,6 +83,7 @@ export default class LearnHarnessPlugin extends Plugin {
                     this.runner,
                     {
                         app: this.app,
+                        pluginName: this.name,
                         onOpenSettings: () => this.openSetting(),
                         onOpenSiyuanAiSettings: () => this.openSiyuanAiSettings(),
                         onOpenSiyuanDoc: (docId) => this.openSiyuanDocument(docId),
@@ -99,6 +101,7 @@ export default class LearnHarnessPlugin extends Plugin {
         this.eventBus.on("open-menu-doctree", this.boundDocTreeMenu);
         this.eventBus.on("click-editortitleicon", this.boundEditorTitleMenu);
         this.eventBus.on("click-blockicon", this.boundBlockIconMenu);
+        this.eventBus.on("open-siyuan-url-plugin", this.boundPluginUrl);
         this.eventBus.on("sync-start", this.boundSyncStart);
         this.eventBus.on("sync-end", this.boundSyncEnd);
         this.eventBus.on("switch-protyle", this.boundProtyleActive);
@@ -115,6 +118,7 @@ export default class LearnHarnessPlugin extends Plugin {
         this.eventBus.off("open-menu-doctree", this.boundDocTreeMenu);
         this.eventBus.off("click-editortitleicon", this.boundEditorTitleMenu);
         this.eventBus.off("click-blockicon", this.boundBlockIconMenu);
+        this.eventBus.off("open-siyuan-url-plugin", this.boundPluginUrl);
         this.eventBus.off("sync-start", this.boundSyncStart);
         this.eventBus.off("sync-end", this.boundSyncEnd);
         this.eventBus.off("switch-protyle", this.boundProtyleActive);
@@ -124,10 +128,26 @@ export default class LearnHarnessPlugin extends Plugin {
         void this.stores.flushAll();
     }
 
+    private onPluginUrl(e: CustomEvent<{ url?: string }>): void {
+        const rawUrl = e?.detail?.url;
+        if (typeof rawUrl !== "string" || !rawUrl.trim()) return;
+        const anchor = parseLearnHarnessDeepLink(rawUrl, this.name);
+        if (!anchor) return;
+
+        void this.ensureSidebarOpen().then((view) => {
+            if (view) {
+                view.navigateToAnchor(anchor);
+            } else {
+                showMessage("Open the LearnHarness dock from the right sidebar first.", 3000, "info");
+            }
+        });
+    }
+
     private async ensureSidebarOpen(): Promise<SidebarView | null> {
         const dockTypeFull = `${this.name}${DOCK_TYPE}`;
-        const dockBtn = document.querySelector(
-            `.dock__item[data-type="${dockTypeFull}"]`,
+        const dockBtn = (
+            document.querySelector(`.dock__item[data-type="${dockTypeFull}"]`) ??
+            document.querySelector(`[data-type="${dockTypeFull}"]`)
         ) as HTMLElement | null;
 
         if (dockBtn && !dockBtn.classList.contains("dock__item--active")) {

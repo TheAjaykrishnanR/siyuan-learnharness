@@ -85,13 +85,112 @@ const ICON = {
     check: `<svg class="lh-svg-icon" viewBox="0 0 24 24" width="13" height="13"><polyline points="20 6 9 17 4 12"/></svg>`,
     undo: `<svg class="lh-svg-icon" viewBox="0 0 24 24" width="13" height="13"><path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 5.5 5.5a5.5 5.5 0 0 1-5.5 5.5H11"/></svg>`,
     insert: `<svg class="lh-svg-icon" viewBox="0 0 24 24" width="13" height="13"><path d="M12 3v12"/><path d="m8 11 4 4 4-4"/><path d="M4 17v2a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-2"/></svg>`,
+    link: `<svg class="lh-svg-icon" viewBox="0 0 24 24" width="13" height="13"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>`,
     scribble: `<svg class="lh-svg-icon" viewBox="0 0 24 24" width="14" height="14"><path d="M12 19l7-7 3 3-7 7-3-3z"/><path d="M18 13l-1.5-7.5L2 2l3.5 14.5L13 18l5-5z"/></svg>`,
     expand: `<svg class="lh-svg-icon" viewBox="0 0 24 24" width="13" height="13"><polyline points="15 3 21 3 21 9"/><polyline points="9 21 3 21 3 15"/><line x1="21" y1="3" x2="14" y2="10"/><line x1="3" y1="21" x2="10" y2="14"/></svg>`,
     collapse: `<svg class="lh-svg-icon" viewBox="0 0 24 24" width="13" height="13"><polyline points="4 14 10 14 10 20"/><polyline points="20 10 14 10 14 4"/><line x1="14" y1="10" x2="21" y2="3"/><line x1="3" y1="21" x2="10" y2="14"/></svg>`,
 };
 
+export interface LearnHarnessAnchor {
+    chatId: string;
+    messageId?: string;
+    blockIndex?: number;
+}
+
+const DEFAULT_PLUGIN_NAME = "siyuan-learnharness";
+
+export function buildLearnHarnessDeepLink(
+    anchor: LearnHarnessAnchor,
+    pluginName = DEFAULT_PLUGIN_NAME,
+): string {
+    const params = new URLSearchParams();
+    params.set("chat", anchor.chatId);
+    if (anchor.messageId) params.set("msg", anchor.messageId);
+    if (typeof anchor.blockIndex === "number" && Number.isInteger(anchor.blockIndex) && anchor.blockIndex >= 0) {
+        params.set("block", String(anchor.blockIndex));
+    }
+    const safePlugin = (pluginName || DEFAULT_PLUGIN_NAME).trim() || DEFAULT_PLUGIN_NAME;
+    return `siyuan://plugins/${encodeURIComponent(safePlugin)}/jump?${params.toString()}`;
+}
+
+function extractReadableRefLabel(rawMarkdown: string, fallback: string): string {
+    // Remove fenced code blocks (including ```solvegraph, ```visual, ```mermaid, etc.)
+    const withoutFences = rawMarkdown
+        .replace(/```[\s\S]*?```/g, "\n")
+        .replace(/```[\s\S]*$/g, "\n")
+        .replace(/~~~[\s\S]*?~~~/g, "\n")
+        .replace(/~~~[\s\S]*$/g, "\n");
+
+    const lines = withoutFences
+        .split(/\r?\n/)
+        .map((line) =>
+            line
+                .replace(/^\s{0,3}#{1,6}\s+/, "")
+                .replace(/^\s*[-*+]\s+/, "")
+                .replace(/^\s*\d+\.\s+/, "")
+                .replace(/^\s*>\s?/, "")
+                .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+                .replace(/[*_`~]/g, "")
+                .replace(/\$\$?/g, "")
+                .replace(/\s+/g, " ")
+                .trim(),
+        )
+        .filter((line) => line.length > 0 && !/^[-=|:]+$/.test(line));
+
+    if (lines.length > 0) {
+        return lines[0]!;
+    }
+    return fallback;
+}
+
+export function formatLearnHarnessRefMarkdown(
+    label: string,
+    anchor: LearnHarnessAnchor,
+    pluginName = DEFAULT_PLUGIN_NAME,
+): string {
+    const cleaned = label
+        .replace(/\s+/g, " ")
+        .replace(/\[/g, "(")
+        .replace(/\]/g, ")")
+        .trim();
+    const maxLen = 44;
+    const clipped = cleaned.length > maxLen ? `${cleaned.slice(0, maxLen - 1).trimEnd()}…` : cleaned;
+    const text = clipped ? `↗ ${clipped}` : "↗ LearnHarness";
+    return `[${text}](${buildLearnHarnessDeepLink(anchor, pluginName)})`;
+}
+
+export function parseLearnHarnessDeepLink(
+    rawUrl: string,
+    expectedPluginName = DEFAULT_PLUGIN_NAME,
+): LearnHarnessAnchor | null {
+    try {
+        const parsed = new URL(rawUrl.trim());
+        if (parsed.protocol !== "siyuan:" || parsed.hostname !== "plugins") return null;
+        const segments = parsed.pathname.split("/").filter(Boolean).map((s) => decodeURIComponent(s));
+        if (segments.length < 2) return null;
+        const targetPlugin = segments[0];
+        if (expectedPluginName && targetPlugin !== expectedPluginName) return null;
+        if (segments[1] !== "jump") return null;
+
+        const chatId = parsed.searchParams.get("chat")?.trim();
+        if (!chatId) return null;
+
+        const messageId = parsed.searchParams.get("msg")?.trim() || undefined;
+        const rawBlock = parsed.searchParams.get("block");
+        let blockIndex: number | undefined;
+        if (rawBlock !== null && rawBlock.trim() !== "") {
+            const n = Number(rawBlock);
+            if (Number.isInteger(n) && n >= 0) blockIndex = n;
+        }
+        return { chatId, messageId, blockIndex };
+    } catch {
+        return null;
+    }
+}
+
 export interface SidebarCallbacks {
     app: App;
+    pluginName?: string;
     onOpenSettings: () => void;
     onOpenSiyuanAiSettings?: () => void;
     onOpenSiyuanDoc: (docId: string) => void;
@@ -140,11 +239,13 @@ export class SidebarView {
     private selectionBarEl!: HTMLElement;
     private currentSelectionQuote = "";
     private currentSelectionMarkdown = "";
+    private currentSelectionMessageId: string | null = null;
     private currentSelectionAnchor: {
         messageId: string;
         blockIndex: number;
         previousBlockText?: string;
     } | null = null;
+    private jumpHighlightTimer: number | null = null;
     private graphBtnEl!: HTMLElement;
     private mistakesBtnEl!: HTMLElement;
     private mistakesBadgeEl!: HTMLElement;
@@ -413,6 +514,105 @@ export class SidebarView {
         this.renderAllChat();
     }
 
+    /** Jump directly to a specific chat, message, or step block from a SiYuan deep link. */
+    public navigateToAnchor(anchor: LearnHarnessAnchor): void {
+        const chat = this.stores.chatStore.getChat(anchor.chatId);
+        if (!chat) {
+            showMessage("That LearnHarness chat no longer exists.", 3000, "info");
+            return;
+        }
+
+        if (this.activeChatId !== anchor.chatId || this.viewMode !== "chat") {
+            this.selectChat(anchor.chatId);
+        }
+
+        if (!anchor.messageId) {
+            requestAnimationFrame(() => {
+                if (this.streamEl) this.streamEl.scrollTop = this.streamEl.scrollHeight;
+            });
+            return;
+        }
+
+        // Wait two frames so layout and any initial scroll-to-bottom have settled
+        requestAnimationFrame(() => {
+            requestAnimationFrame(() => {
+                this.scrollToAnchorInStream(anchor);
+            });
+        });
+    }
+
+    private scrollToAnchorInStream(anchor: LearnHarnessAnchor): void {
+        if (!this.streamEl || !anchor.messageId) return;
+        const escapedMsgId =
+            typeof CSS !== "undefined" && typeof CSS.escape === "function"
+                ? CSS.escape(anchor.messageId)
+                : anchor.messageId.replace(/"/g, '\\"');
+        const msgEl = this.streamEl.querySelector(
+            `.lh-msg[data-msg-id="${escapedMsgId}"]`,
+        ) as HTMLElement | null;
+        if (!msgEl) {
+            showMessage("Opened chat — the referenced message is no longer present.", 2800, "info");
+            return;
+        }
+
+        let targetEl: HTMLElement = msgEl;
+        if (typeof anchor.blockIndex === "number") {
+            const blockEl = msgEl.querySelector(
+                `.lh-step-block[data-block-idx="${anchor.blockIndex}"]`,
+            ) as HTMLElement | null;
+            if (blockEl) targetEl = blockEl;
+        }
+
+        // Auto-open any enclosing collapsed <details> (e.g., Solution or Thinking pill)
+        let parentDetails = targetEl.closest("details") as HTMLDetailsElement | null;
+        while (parentDetails) {
+            parentDetails.open = true;
+            parentDetails = parentDetails.parentElement?.closest("details") as HTMLDetailsElement | null;
+        }
+
+        targetEl.scrollIntoView({ behavior: "smooth", block: "center" });
+
+        // Clear any previous highlight and pulse the target region
+        this.streamEl
+            .querySelectorAll(".lh-jump-highlight")
+            .forEach((el) => el.classList.remove("lh-jump-highlight"));
+        if (this.jumpHighlightTimer !== null) {
+            window.clearTimeout(this.jumpHighlightTimer);
+            this.jumpHighlightTimer = null;
+        }
+        // Force reflow so re-jumping to the same block replays the animation
+        void targetEl.offsetWidth;
+        targetEl.classList.add("lh-jump-highlight");
+        this.jumpHighlightTimer = window.setTimeout(() => {
+            targetEl.classList.remove("lh-jump-highlight");
+            this.jumpHighlightTimer = null;
+        }, 2200);
+    }
+
+    private insertRegionReference(
+        anchor: LearnHarnessAnchor,
+        label: string,
+        feedbackBtn?: HTMLElement | null,
+        originalIconHtml?: string,
+    ): boolean {
+        const md = formatLearnHarnessRefMarkdown(label, anchor, this.callbacks.pluginName);
+        const res = insertMarkdownAtCursor(md);
+        if (res.ok) {
+            if (feedbackBtn && originalIconHtml) {
+                feedbackBtn.innerHTML = ICON.check;
+                feedbackBtn.classList.add("lh-msg-action-btn--done");
+                window.setTimeout(() => {
+                    feedbackBtn.innerHTML = originalIconHtml;
+                    feedbackBtn.classList.remove("lh-msg-action-btn--done");
+                }, 1400);
+            }
+            showMessage("Inserted link at cursor", 1800, "info");
+            return true;
+        }
+        showMessage(res.reason || "Could not insert into active note.", 3000, "info");
+        return false;
+    }
+
     /** Host a SiYuan block or note directly in the chat input box (or start a session from it). */
     public async startSessionFromSiyuanNote(docId: string, customPrompt?: string): Promise<void> {
         try {
@@ -637,6 +837,9 @@ export class SidebarView {
                         <span class="lh-chat-header__title"></span>
                     </div>
                     <div class="lh-chat-header__actions">
+                        <button type="button" class="lh-header-icon-btn" title="Insert link to this chat at cursor" aria-label="Insert link to this chat at cursor" data-action="insert-chat-ref">
+                            ${ICON.link}
+                        </button>
                         <button type="button" class="lh-header-icon-btn" title="New Chat" aria-label="New Chat" data-action="new-chat">
                             ${ICON.plus}
                         </button>
@@ -714,6 +917,7 @@ export class SidebarView {
                     <button type="button" class="lh-selection-bar__btn" data-sel-action="example" title="Give a concrete example or intuition">${ICON.spark}<span>Example</span></button>
                     <button type="button" class="lh-selection-bar__btn" data-sel-action="custom" title="Ask your own question about this selection">${ICON.ask}<span>Ask</span></button>
                     <button type="button" class="lh-selection-bar__btn" data-sel-action="insert-cursor" title="Insert selection into active note at cursor">${ICON.insert}<span>Insert</span></button>
+                    <button type="button" class="lh-selection-bar__btn" data-sel-action="insert-ref" title="Insert link to this region at cursor">${ICON.link}<span>Link</span></button>
                 </div>
             </div>
         `;
@@ -1639,11 +1843,19 @@ export class SidebarView {
 
         if (parts.length === 0) return "";
         const hasProse = m.content.some((b) => b.type === "text" && b.text.trim().length > 0);
-        if (hasProse) {
+        const hasLinkableCard = m.content.some(
+            (b) => b.type === "toolCall" && (b.name === "conclude" || b.name === "problem"),
+        );
+        if (hasProse || hasLinkableCard) {
             parts.push(`
                 <div class="lh-msg__meta lh-msg__meta--assistant">
-                    <button type="button" class="lh-msg-action-btn" data-action="copy-assistant-msg" data-msg-id="${escapeHtml(m.id)}" title="Copy message as Markdown" aria-label="Copy message as Markdown">${ICON.copy}</button>
-                    <button type="button" class="lh-msg-action-btn" data-action="insert-assistant-msg" data-msg-id="${escapeHtml(m.id)}" title="Insert full message into active note at cursor" aria-label="Insert full message into active note">${ICON.insert}</button>
+                    ${
+                        hasProse
+                            ? `<button type="button" class="lh-msg-action-btn" data-action="copy-assistant-msg" data-msg-id="${escapeHtml(m.id)}" title="Copy message as Markdown" aria-label="Copy message as Markdown">${ICON.copy}</button>
+                    <button type="button" class="lh-msg-action-btn" data-action="insert-assistant-msg" data-msg-id="${escapeHtml(m.id)}" title="Insert full message into active note at cursor" aria-label="Insert full message into active note">${ICON.insert}</button>`
+                            : ""
+                    }
+                    <button type="button" class="lh-msg-action-btn" data-action="insert-assistant-ref" data-msg-id="${escapeHtml(m.id)}" title="Insert link to this response at cursor" aria-label="Insert link to this response at cursor">${ICON.link}</button>
                 </div>
             `);
         }
@@ -2298,6 +2510,13 @@ export class SidebarView {
                 }
                 this.syncViewMode();
                 return;
+            } else if (action === "insert-chat-ref") {
+                const chat = this.peekActiveChat();
+                if (!chat) {
+                    showMessage("Open or start a chat first.", 2000, "info");
+                    return;
+                }
+                this.insertRegionReference({ chatId: chat.id }, chat.title || "LearnHarness Chat", target, ICON.link);
             } else if (action === "new-chat") {
                 const created = this.stores.chatStore.createChat({ title: "New Chat", kind: "auto" });
                 this.selectChat(created.id);
@@ -2362,6 +2581,22 @@ export class SidebarView {
             } else if (action === "undo-user-msg") {
                 const msgId = target.dataset.msgId;
                 if (msgId) this.undoUserMessage(msgId);
+            } else if (action === "insert-assistant-ref") {
+                const msgId = target.dataset.msgId;
+                const chat = this.peekActiveChat();
+                if (!msgId || !chat) return;
+                const msg = chat.messages.find((m) => m.id === msgId);
+                if (!msg || msg.role !== "assistant") return;
+                const rawText = msg.content
+                    .filter((b): b is { type: "text"; text: string } => b.type === "text" && b.text.trim().length > 0)
+                    .map((b) => b.text)
+                    .join("\n\n");
+                const isConclude = msg.content.some((b) => b.type === "toolCall" && b.name === "conclude");
+                const fallback = chat.title || "LearnHarness";
+                const label = isConclude
+                    ? `Solution: ${chat.title || "Problem"}`
+                    : extractReadableRefLabel(rawText, fallback);
+                this.insertRegionReference({ chatId: chat.id, messageId: msgId }, label, target, ICON.link);
             } else if (action === "copy-assistant-msg" || action === "insert-assistant-msg") {
                 const msgId = target.dataset.msgId;
                 const chat = this.peekActiveChat();
@@ -2792,6 +3027,8 @@ export class SidebarView {
         // Capture block anchor if selection is inside a decorated assistant step block
         const stepBlock = anchorEl.closest(".lh-step-block") as HTMLElement | null;
         const msgWrap = anchorEl.closest(".lh-msg--assistant[data-msg-id]") as HTMLElement | null;
+        const anyMsgWrap = msgWrap ?? (anchorEl.closest(".lh-msg[data-msg-id]") as HTMLElement | null);
+        this.currentSelectionMessageId = anyMsgWrap?.dataset?.msgId ?? null;
         if (stepBlock && msgWrap && msgWrap.dataset.msgId) {
             const blockIndex = Number(stepBlock.dataset.blockIdx ?? "0");
             const prevBlock = this.findPreviousStepBlock(msgWrap, blockIndex);
@@ -2870,6 +3107,7 @@ export class SidebarView {
             const quote = this.currentSelectionQuote;
             const selectedMd = this.currentSelectionMarkdown || quote;
             const anchor = this.currentSelectionAnchor;
+            const selMsgId = this.currentSelectionMessageId;
             this.hideSelectionBar();
             window.getSelection()?.removeAllRanges();
 
@@ -2882,6 +3120,15 @@ export class SidebarView {
                 } else {
                     showMessage(res.reason || "Could not insert into active note.", 3000, "info");
                 }
+                return;
+            }
+
+            if (rawAction === "insert-ref") {
+                if (!this.activeChatId) return;
+                const refAnchor: LearnHarnessAnchor = anchor
+                    ? { chatId: this.activeChatId, messageId: anchor.messageId, blockIndex: anchor.blockIndex }
+                    : { chatId: this.activeChatId, messageId: selMsgId ?? undefined };
+                this.insertRegionReference(refAnchor, quote);
                 return;
             }
 
@@ -3047,6 +3294,7 @@ export class SidebarView {
                     <button type="button" class="lh-block-actions__btn" data-block-action="example" title="Give an example or intuition">${ICON.spark}</button>
                     <button type="button" class="lh-block-actions__btn" data-block-action="custom" title="Ask a custom question about this block">${ICON.ask}</button>
                     <button type="button" class="lh-block-actions__btn" data-block-action="insert-cursor" title="Insert into active note at cursor">${ICON.insert}</button>
+                    <button type="button" class="lh-block-actions__btn" data-block-action="insert-ref" title="Insert link to this step at cursor">${ICON.link}</button>
                 `;
                 blockEl.appendChild(actions);
 
@@ -3285,6 +3533,28 @@ export class SidebarView {
                     } else {
                         showMessage(res.reason || "Could not insert into active note.", 3000, "info");
                     }
+                    return;
+                }
+
+                if (rawAction === "insert-ref") {
+                    if (!this.activeChatId) return;
+                    const msgEl = blockBtn.closest(".lh-msg--assistant[data-msg-id]") as HTMLElement | null;
+                    if (!msgEl?.dataset.msgId) return;
+                    const blockIndex = Number(blockEl.dataset.blockIdx ?? "0");
+                    const label =
+                        this.extractBlockLatexText(blockEl) ||
+                        this.peekActiveChat()?.title ||
+                        "LearnHarness";
+                    this.insertRegionReference(
+                        {
+                            chatId: this.activeChatId,
+                            messageId: msgEl.dataset.msgId,
+                            blockIndex: Number.isNaN(blockIndex) ? 0 : blockIndex,
+                        },
+                        label,
+                        blockBtn,
+                        ICON.link,
+                    );
                     return;
                 }
 
